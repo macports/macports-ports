@@ -5,11 +5,13 @@ PortGroup           python 1.0
 
 name                py-marimo
 version             0.26.0
-revision            1
+revision            2
 
 categories-append   devel science
-platforms           {darwin any}
-supported_archs     noarch
+# The GitHub Copilot language server bundled with marimo includes prebuilt
+# binaries, only for arm64 and x86_64; one architecture is installed.
+supported_archs     arm64 x86_64
+universal_variant   no
 license             Apache-2
 maintainers         {reneeotten @reneeotten} openmaintainer
 
@@ -27,6 +29,33 @@ python.pep517_backend uv
 
 if {${name} ne ${subport}} {
     patchfiles      patch-pyproject.toml.diff
+
+    # The Copilot language server ships ripgrep and Node.js modules prebuilt
+    # for macOS, Linux and Windows on arm64 and x64. Keep only the macOS ones
+    # for the architecture being built, and thin kerberos.node, which is
+    # universal, to it.
+    post-destroot {
+        set copilot ${destroot}${python.pkgd}/marimo/_lsp/copilot
+        set keep [string map {x86_64 x64} ${configure.build_arch}]
+        foreach kind {bin compiled} {
+            foreach dir [glob -directory ${copilot}/${kind} *] {
+                if {[file tail ${dir}] ne "darwin"} {
+                    file delete -force ${dir}
+                }
+            }
+            foreach dir [glob -directory ${copilot}/${kind}/darwin *] {
+                if {[file tail ${dir}] ne ${keep}} {
+                    file delete -force ${dir}
+                }
+            }
+        }
+        foreach module [glob ${copilot}/compiled/darwin/${keep}/*.node] {
+            if {[llength [exec lipo -archs ${module}]] > 1} {
+                exec lipo ${module} -thin ${configure.build_arch} -output ${module}.thin
+                file rename -force ${module}.thin ${module}
+            }
+        }
+    }
 
     # required packages
     depends_run-append \
@@ -68,4 +97,16 @@ if {${name} ne ${subport}} {
     depends_run-append \
                     port:py${python.version}-httpx2 \
                     port:py${python.version}-mcp
+
+    # The sdist ships no tests; the script checks that only this
+    # architecture's Copilot binaries are installed and that its ripgrep runs,
+    # renders markdown with the pymdown-extensions marimo uses, binds the zmq
+    # sockets of an app host, and checks marimo's MCP servers and client
+    # transports, which import the MCP SDK, httpx2 and zmq only when used.
+    test.run        yes
+    python.test_framework
+    test.cmd        ${python.bin}
+    test.target     ${filespath}/test_marimo.py
+    test.env-append PYTHONPATH=${destroot}${python.pkgd} \
+                    PYTHONNOUSERSITE=1
 }
