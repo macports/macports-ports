@@ -1,6 +1,6 @@
 --- app-server-daemon/src/lib.rs.orig
 +++ app-server-daemon/src/lib.rs
-@@ -48,6 +48,7 @@
+@@ -67,6 +67,7 @@
  const LEGACY_UPDATE_PID_FILE_NAME: &str = "app-server-updater.pid";
  const DAEMON_PID_FILE_NAME: &str = "daemon.pid";
  const DAEMON_UPDATE_PID_FILE_NAME: &str = "daemon-updater.pid";
@@ -8,17 +8,7 @@
  const OPERATION_LOCK_FILE_NAME: &str = "daemon.lock";
  const SETTINGS_FILE_NAME: &str = "settings.json";
  const STATE_DIR_NAME: &str = "app-server-daemon";
-@@ -283,6 +284,9 @@
- pub async fn update(
-     http_client_factory: codex_http_client::HttpClientFactory,
- ) -> Result<UpdateOutput> {
-+    if PACKAGE_MANAGER_CODEX_BIN.is_some() {
-+        return Err(anyhow!("update the daemon through the package manager"));
-+    }
-     ensure_supported_platform()?;
-     #[cfg(windows)]
-     backend::windows::ensure_not_elevated()?;
-@@ -318,14 +322,17 @@
+@@ -368,14 +369,17 @@
              .as_path()
              .to_path_buf();
          let state_dir = codex_home.as_path().join(STATE_DIR_NAME);
@@ -41,9 +31,9 @@
 +            (DAEMON_PID_FILE_NAME, DAEMON_UPDATE_PID_FILE_NAME)
 +        };
          Ok(Self {
+             log_diagnostics: false,
              socket_path,
-             pid_file: state_dir.join(pid_file),
-@@ -354,7 +361,9 @@
+@@ -413,7 +417,9 @@
              .parent()
              .and_then(Path::parent)
              .context("daemon settings path has no Codex home")?;
@@ -54,7 +44,7 @@
              (LEGACY_PID_FILE_NAME, LEGACY_UPDATE_PID_FILE_NAME)
          } else {
              (DAEMON_PID_FILE_NAME, DAEMON_UPDATE_PID_FILE_NAME)
-@@ -657,7 +666,7 @@
+@@ -780,7 +786,7 @@
          let _operation_lock = self.acquire_operation_lock().await?;
          let selected = self.current_installation()?;
          let settings = selected.load_settings().await?;
@@ -63,18 +53,7 @@
              let _ = selected
                  .set_remote_control_locked(RemoteControlMode::Enabled)
                  .await?;
-@@ -845,6 +854,10 @@
- 
-     async fn ensure_managed_updater(&self, settings: &DaemonSettings) -> Result<bool> {
-         let updater = backend::pid_update_loop_backend(self.backend_paths(settings));
-+        if PACKAGE_MANAGER_CODEX_BIN.is_some() {
-+            updater.stop().await?;
-+            return Ok(false);
-+        }
-         if !settings.auto_update_enabled {
-             updater.stop().await?;
-             return Ok(false);
-@@ -895,6 +908,9 @@
+@@ -1079,6 +1085,9 @@
      }
  
      fn current_managed_codex_bin(&self) -> Result<PathBuf> {
@@ -86,7 +65,7 @@
              .settings_file
 --- app-server-daemon/src/prepare_install.rs.orig
 +++ app-server-daemon/src/prepare_install.rs
-@@ -26,6 +26,9 @@
+@@ -28,6 +28,9 @@
  
  /// Prepare a missing package while the caller holds the daemon operation lock.
  pub(super) async fn prepare(daemon: &Daemon, settings: &DaemonSettings) -> Result<()> {
@@ -96,13 +75,26 @@
      let source = InstallContext::current().package_layout.as_ref();
      // Keep package replacement state out of the CLI dispatcher's async stack frame.
      Box::pin(prepare_from_package(
-@@ -45,6 +48,9 @@
- pub async fn update_from_cli(
-     confirm: impl FnOnce(&InstallRequest) -> Result<bool>,
- ) -> Result<Option<crate::UpdateOutput>> {
+--- app-server-daemon/src/update_policy.rs.orig
++++ app-server-daemon/src/update_policy.rs
+@@ -11,6 +11,9 @@
+ use crate::Daemon;
+ 
+ pub(crate) async fn allowed(daemon: &Daemon) -> Result<bool> {
 +    if crate::PACKAGE_MANAGER_CODEX_BIN.is_some() {
-+        return Err(anyhow!("update the daemon through the package manager"));
++        return Ok(false);
 +    }
-     crate::ensure_supported_platform()?;
-     #[cfg(windows)]
-     crate::backend::windows::ensure_not_elevated()?;
+     let home = daemon
+         .settings_file
+         .parent()
+@@ -21,6 +24,10 @@
+ 
+ pub(crate) async fn ensure_allowed(daemon: &Daemon) -> Result<()> {
+     anyhow::ensure!(
++        crate::PACKAGE_MANAGER_CODEX_BIN.is_none(),
++        "update the daemon through the package manager"
++    );
++    anyhow::ensure!(
+         allowed(daemon).await?,
+         "Daemon updates are disabled by managed policy (features.daemon_updates = false)."
+     );
