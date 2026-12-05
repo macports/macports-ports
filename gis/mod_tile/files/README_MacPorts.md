@@ -60,6 +60,27 @@ The output of the various scripts and utilities are written to log files under
 deployed to `@PREFIX@/etc/logrotate.d/renderd`.  Please see the `logrotate`
 man pages for further information.
 
+### Apache Configuration
+
+Add an entry providing the `mod_tile` configuration parameters to your Apache
+configuration file, e.g.:
+
+	<VirtualHost *:80>
+
+		<IfModule tile_module>
+			ModTileTileDir @PREFIX@/var/lib/mod_tile
+			LoadTileConfigFile @PREFIX@/etc/renderd/renderd.conf
+			ModTileRenderdSocketName @PREFIX@/var/run/renderd/renderd.sock
+			ModTileRequestTimeout 0
+			ModTileMissingRequestTimeout 30
+		</IfModule>
+
+	</VirtualHost>
+
+Reload Apache with:
+
+	$ sudo port reload apache2
+
 ## Cleanup and Starting Afresh
 
 To delete the imported data and start afresh, delete the database and the
