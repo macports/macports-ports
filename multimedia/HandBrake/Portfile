@@ -10,7 +10,7 @@ use_xcode           yes
 name                HandBrake
 version             1.11.2
 categories          multimedia aqua
-platforms           macosx
+platforms           {macosx >= 22}
 license             GPL-2
 maintainers         {larryv @larryv}
 
@@ -24,6 +24,11 @@ livecheck.type      regex
 livecheck.url       https://handbrake.fr/downloads.php
 livecheck.regex     {Current Version: (\d(?:\.\d+)+)}
 
+# With Xcode 26 and later the Metal toolchain is a separate component.
+notes-append "HandBrake requires Xcode 15.2 or later.  With Xcode 26 or \
+later, also install the Metal Toolchain from Xcode Settings > Components \
+(or run: sudo xcodebuild -downloadComponent MetalToolchain)."
+
 subport HandBrakeCLI {
     categories-delete   aqua
     description-append  (CLI)
@@ -33,8 +38,11 @@ subport HandBrakeCLI {
     livecheck.type      none
 }
 
-# Upstream requires macOS 13.5 to build HandBrake 1.11.x.
+# Upstream requires macOS 13.5 to build HandBrake 1.11.x.  Mark older systems
+# as known to fail so the error is clear instead of a fetch or configure
+# failure.
 if {${os.platform} eq "darwin" && [vercmp ${os.version} 13.5] < 0} {
+    known_fail yes
     pre-fetch {
         ui_error "Building ${subport} ${version} requires macOS 13.5 or later."
         return -code error "unsupported platform"
@@ -60,8 +68,6 @@ universal_variant   no
 # Pre-fetch all of them so the build never accesses the network.
 depends_build       port:autoconf \
                     port:automake \
-                    port:cargo \
-                    port:cargo-c \
                     port:cmake \
                     port:libtool \
                     port:m4 \
@@ -78,9 +84,10 @@ depends_lib         port:bzip2 \
                     port:libiconv \
                     port:zlib
 
-# Use Apple's clang, as upstream does.  This also avoids a dependency on
-# MacPorts' libc++ runtime in the final binary.
-compiler.blacklist-append  macports-clang-* gcc-*
+# Use Apple's clang, as upstream does.  GCC cannot build the Objective-C++
+# and Metal parts, and a MacPorts clang would add a libc++ runtime dependency
+# to the final binary.
+compiler.blacklist-append  gcc-*
 
 use_bzip2           yes
 
@@ -116,8 +123,7 @@ distfiles           ${distname}${extract.suffix}:src \
                     libdvdread-7.0.1.tar.bz2:hbcontribs2 \
                     libdvdnav-7.0.0.tar.bz2:hbcontribs2 \
                     libbluray-1.4.0.tar.xz:hbcontribs2 \
-                    xz-5.8.2.tar.bz2:hbcontribs2 \
-                    dovi_tool-libdovi-3.3.2_vendor.tar.gz:hbcontribs2
+                    xz-5.8.2.tar.bz2:hbcontribs2
 
 checksums           ${distname}${extract.suffix} \
                         rmd160  32f6b488e7570d45d988f00eab591c9777f838d3 \
@@ -214,11 +220,7 @@ checksums           ${distname}${extract.suffix} \
                     xz-5.8.2.tar.bz2 \
                         rmd160  e599f983d156678626a7a978ab2d70920d488b25 \
                         sha256  60345d7c0b9c8d7ffa469e96898c300def3669f5047fc76219b819340839f3d8 \
-                        size    1999287 \
-                    dovi_tool-libdovi-3.3.2_vendor.tar.gz \
-                        rmd160  d959107f21f45533136af32614681bbd5256f022 \
-                        sha256  7a6eac8975ba576cad48eae7e569eebb988bce8f47a0e259647b206e938429cb \
-                        size    16049030
+                        size    1999287
 
 # Only the HandBrake source tarball is extracted by MacPorts; the contrib
 # tarballs are unpacked by HandBrake's own build system.
@@ -229,10 +231,10 @@ post-extract {
     ln -sfh ${distpath} ${worksrcpath}/download
 }
 
-# libdovi is built from its vendored-crates tarball so that cargo never
-# accesses the network; the Sparkle framework is removed because MacPorts
-# must not use the in-application updater and xcodebuild would otherwise
-# fetch it through Swift Package Manager; ffmpeg's X11 support is disabled
+# When libdovi is enabled, it is built from its vendored-crates tarball so
+# that cargo never accesses the network; the Sparkle framework is removed
+# because MacPorts must not use the in-application updater and xcodebuild
+# would otherwise fetch it through Swift Package Manager; ffmpeg's X11 support is disabled
 # so an installed X server cannot change what gets linked; the Xcode build
 # keeps its DerivedData inside the work directory and turns off user script
 # sandboxing, because the MacPorts build sandbox allows neither writes to
@@ -255,7 +257,7 @@ configure.args      --build=build \
                     --prefix=${prefix} \
                     --disable-gtk \
                     --disable-df-fetch \
-                    --enable-libdovi \
+                    --disable-libdovi \
                     --enable-x265 \
                     --cc=${configure.cc} \
                     --python=${prefix}/bin/python3.14 \
@@ -294,6 +296,22 @@ destroot {
     }
 }
 
+# libdovi is optional upstream and pulls in the Rust toolchain.  Keep it
+# enabled by default to match upstream's feature set, but allow users to
+# opt out with -libdovi.
+variant libdovi description {Enable Dolby Vision support via libdovi (requires Rust)} {
+    depends_build-append  port:cargo \
+                          port:cargo-c
+    configure.args-replace --disable-libdovi --enable-libdovi
+
+    distfiles-append      dovi_tool-libdovi-3.3.2_vendor.tar.gz:hbcontribs2
+    checksums-append      dovi_tool-libdovi-3.3.2_vendor.tar.gz \
+                              rmd160  d959107f21f45533136af32614681bbd5256f022 \
+                              sha256  7a6eac8975ba576cad48eae7e569eebb988bce8f47a0e259647b206e938429cb \
+                              size    16049030
+}
+default_variants    +libdovi
+
 # fdk-aac is not GPL-compatible, so binaries built with this variant are
 # not redistributable and are excluded from MacPorts binary archives.
 variant fdk_aac description {Enable AAC encoding via Fraunhofer FDK AAC (nonfree)} {
@@ -310,12 +328,4 @@ variant fdk_aac description {Enable AAC encoding via Fraunhofer FDK AAC (nonfree
 if {[variant_isset fdk_aac]} {
     notes-append "This build includes fdk-aac, which is not compatible with \
 the GPL.  The resulting binaries are not redistributable."
-}
-
-livecheck.type      regex
-livecheck.url       https://handbrake.fr/downloads.php
-livecheck.regex     {Current Version: (\d(?:\.\d+)+)}
-
-subport HandBrakeCLI {
-    livecheck.type  none
 }
