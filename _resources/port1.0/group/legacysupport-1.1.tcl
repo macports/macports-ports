@@ -30,13 +30,17 @@ options legacysupport.newest_darwin_requires_legacy
 default legacysupport.newest_darwin_requires_legacy ${legacysupport::ls_max_darwin_support}
 
 options legacysupport.use_static
-default legacysupport.use_static        no
+default legacysupport.use_static            no
 
 options legacysupport.redirect_bins
-default legacysupport.redirect_bins     {}
+default legacysupport.redirect_bins         {}
 
 options legacysupport.use_mp_libcxx
-default legacysupport.use_mp_libcxx     no
+default legacysupport.use_mp_libcxx         no
+
+# Use the headers installed by the macports-libcxx port or the compiler's headers
+options legacysupport.use_mp_libcxx_headers
+default legacysupport.use_mp_libcxx_headers no
 
 if {[exists makefile.override]} {
     pre-configure {
@@ -164,9 +168,15 @@ proc legacysupport::add_legacysupport {} {
         # Flags for using MP libcxx
         if { [option legacysupport.use_mp_libcxx] && ${configure.cxx_stdlib} eq "libc++" } {
             legacysupport::add_once depends_lib append port:macports-libcxx
-            append ls_cache_incpath  " ${prefix}/include/libcxx/v1"
             append ls_cache_ldflags  " -L${prefix}/lib/libcxx"
-            append ls_cache_cppflags " -nostdinc++ -isystem${prefix}/include/libcxx/v1"
+
+            # use the headers installed by the macports-libcxx port or the compiler's headers
+            if {[option legacysupport.use_mp_libcxx_headers]} {
+                append ls_cache_cppflags " -nostdinc++ -isystem${prefix}/include/libcxx/v1"
+                append ls_cache_incpath  " ${prefix}/include/libcxx/v1"
+            } else {
+                append ls_cache_cppflags " -D_LIBCPP_DISABLE_AVAILABILITY"
+            }
         }
 
         ui_debug "legacysupport: ldflags  ${ls_cache_ldflags}"
