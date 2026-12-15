@@ -167,6 +167,7 @@ proc legacysupport::add_legacysupport {} {
 
         # Flags for using MP libcxx
         if { [option legacysupport.use_mp_libcxx] && ${configure.cxx_stdlib} eq "libc++" } {
+            legacysupport::add_once compiler.blacklist append {clang < 1500}
             legacysupport::add_once depends_lib append port:macports-libcxx
             append ls_cache_ldflags  " -L${prefix}/lib/libcxx"
 
