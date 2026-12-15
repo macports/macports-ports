@@ -219,6 +219,8 @@ configure.cmd       ${prefix}/bin/cmake
 # Policy 25=new: identify Apple Clang as AppleClang to ensure
 #                consistency in compiler feature determination
 # Policy 60=new: don't rewrite ${prefix}/lib/libfoo.dylib as -lfoo
+# Policy 94=new: don't keep looking for Python installations after an
+#                appropriate one is found
 default configure.pre_args {[list \
                     -DCMAKE_BUILD_TYPE=${cmake.build_type} \
                     -DCMAKE_INSTALL_PREFIX="${cmake.install_prefix}" \
@@ -231,6 +233,7 @@ default configure.pre_args {[list \
                     {-DCMAKE_OBJCXX_COMPILER="$CXX"} \
                     -DCMAKE_POLICY_DEFAULT_CMP0025=NEW \
                     -DCMAKE_POLICY_DEFAULT_CMP0060=NEW \
+                    -DCMAKE_POLICY_DEFAULT_CMP0094=NEW \
                     -DCMAKE_VERBOSE_MAKEFILE=ON \
                     -DCMAKE_COLOR_MAKEFILE=ON \
                     -DCMAKE_FIND_FRAMEWORK=LAST \
