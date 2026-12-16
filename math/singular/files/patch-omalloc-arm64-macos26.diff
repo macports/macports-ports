@@ -1,0 +1,104 @@
+Fix omalloc memory corruption on arm64 macOS 26.2+ (16K pages).
+omalloc portion of upstream PR (commits 6a47eae152 and 935a043cac):
+https://github.com/Singular/Singular/pull/1356
+https://github.com/Singular/Singular/issues/1316
+
+--- omalloc/configure.ac
++++ omalloc/configure.ac
+@@ -195,16 +195,11 @@ dnl
+ AC_MSG_CHECKING(size of system page)
+ AC_CACHE_VAL(ac_cv_pagesize,
+ ac_cv_pagesize=`getconf PAGESIZE`)
+-# can not really handle pagesizes which are greater -- there must be a
+-# bug somewhere
+-if test $ac_cv_pagesize -gt 8192; then
+-  ac_cv_pagesize=8192
+-fi
+ AC_MSG_RESULT($ac_cv_pagesize)
+-if test "$ac_cv_pagesize" = 4096 || test "$ac_cv_pagesize" = 8192; then
++if test "$ac_cv_pagesize" = 4096 || test "$ac_cv_pagesize" = 8192 || test "$ac_cv_pagesize" = 16384; then
+   AC_DEFINE_UNQUOTED(SIZEOF_SYSTEM_PAGE, $ac_cv_pagesize, "Page-size of the build-system")
+ else
+-AC_MSG_ERROR([need system page to be of size 4096 or 8192, but is $ac_cv_pagesize])
++AC_MSG_ERROR([need system page to be of size 4096, 8192, or 16384, but is $ac_cv_pagesize])
+ fi
+ 
+ AC_DEFINE_UNQUOTED(SIZEOF_OM_PAGE,SIZEOF_SYSTEM_PAGE,Page-size of the build-system)
+--- omalloc/omAllocSystem.c
++++ omalloc/omAllocSystem.c
+@@ -42,6 +42,23 @@
+ 
+ #if defined(HAVE_MALLOC_SIZE)
+   #define _omSizeOfLargeAddr(addr) (malloc_size(addr))
++
++void* omReallocLarge(void* old_addr, size_t new_size)
++{
++  size_t old_size;
++  size_t copy_size;
++  void* new_addr;
++
++  omAssume(!omIsBinPageAddr(old_addr));
++
++  old_size = omSizeOfLargeAddr(old_addr);
++  new_addr = omAllocFromSystem(new_size);
++  new_size = omSizeOfLargeAddr(new_addr);
++  copy_size = (old_size < new_size ? old_size : new_size);
++  memcpy(new_addr, old_addr, copy_size);
++  omFreeSizeToSystem(old_addr, old_size);
++  return new_addr;
++}
+ #elif defined(HAVE_MALLOC_USABLE_SIZE)
+   #define _omSizeOfLargeAddr(addr) (malloc_usable_size(addr))
+ #else
+@@ -251,7 +268,9 @@ void* omReallocSizeFromSystem(void* addr, size_t oldsize, size_t newsize)
+ {
+   void* res;
+ 
+-  /*oldsize=omSizeOfLargeAddr(addr);*/
++#if defined(HAVE_MALLOC_SIZE) || defined(HAVE_MALLOC_USABLE_SIZE)
++  oldsize = _omSizeOfLargeAddr(addr);
++#endif
+   res = OM_REALLOC_FROM_SYSTEM(addr, newsize);
+   if (res == NULL)
+   {
+@@ -268,7 +287,9 @@ void* omReallocSizeFromSystem(void* addr, size_t oldsize, size_t newsize)
+       exit(1);
+     }
+   }
+-  /*newsize=omSizeOfAddr(res);*/
++#if defined(HAVE_MALLOC_SIZE) || defined(HAVE_MALLOC_USABLE_SIZE)
++  newsize = _omSizeOfLargeAddr(res);
++#endif
+ 
+ #ifndef OM_NDEBUG
+   if (((unsigned long) res) + newsize > om_MaxAddr)
+--- omalloc/omAllocSystem.h
++++ omalloc/omAllocSystem.h
+@@ -30,7 +30,11 @@ void* _omVallocFromSystem(size_t size, int fail);
+ void omVfreeToSystem(void* page, size_t size);
+ 
+ 
+-#if defined(HAVE_MALLOC_SIZE) || defined(HAVE_MALLOC_USABLE_SIZE)
++#if defined(HAVE_MALLOC_SIZE)
++#define omAllocLarge(size)             omAllocFromSystem(size)
++void* omReallocLarge(void* old_addr, size_t new_size);
++#define omFreeLarge(addr)              omFreeSizeToSystem(addr, omSizeOfLargeAddr(addr))
++#elif defined(HAVE_MALLOC_USABLE_SIZE)
+ #define omAllocLarge(size)             omAllocFromSystem(size)
+ #define omReallocLarge(addr, new_size) omReallocSizeFromSystem(addr, omSizeOfLargeAddr(addr), new_size)
+ #define omFreeLarge(addr)              omFreeSizeToSystem(addr, omSizeOfLargeAddr(addr))
+--- omalloc/omDerivedConfig.h
++++ omalloc/omDerivedConfig.h
+@@ -23,8 +23,10 @@
+ #define LOG_BIT_SIZEOF_LONG 5
+ #endif
+ 
+-/* SIZEOF_SYSTEM_PAGE == 4096 || SIZEOF_SYSTEM_PAGE == 8192 checked by configure */
+-#if SIZEOF_SYSTEM_PAGE == 8192
++/* SIZEOF_SYSTEM_PAGE == 4096 || SIZEOF_SYSTEM_PAGE == 8192 || SIZEOF_SYSTEM_PAGE == 16384 checked by configure */
++#if SIZEOF_SYSTEM_PAGE == 16384
++#define LOG_BIT_SIZEOF_SYSTEM_PAGE 14
++#elif SIZEOF_SYSTEM_PAGE == 8192
+ #define LOG_BIT_SIZEOF_SYSTEM_PAGE 13
+ #else
+ #define LOG_BIT_SIZEOF_SYSTEM_PAGE 12
