@@ -1,0 +1,393 @@
+--- a/src/mac/create_styled_dmg.sh.in
++++ b/src/mac/create_styled_dmg.sh.in
+@@ -267,7 +267,7 @@
+     fi
+ 
+     # 4. SMAppService plist present.
+-    if [ ! -f "$app/Contents/Library/LaunchDaemons/com.raspberrypi.rpi-imager.writer.plist" ]; then
++    if [ ! -f "$app/Contents/Library/LaunchDaemons/org.macports.rpi-imager.writer.plist" ]; then
+         echo "PREFLIGHT FAIL: SMAppService plist missing"
+         return 1
+     fi
+--- a/src/privileged_io/CMakeLists.txt
++++ b/src/privileged_io/CMakeLists.txt
+@@ -255,6 +255,7 @@
+         "-framework Foundation"
+         "-framework DiskArbitration"
+         "-framework LocalAuthentication"
++        "-framework Security"
+         "-framework ServiceManagement"
+     )
+     target_compile_options(privileged_io PRIVATE -fobjc-arc)
+--- a/src/privileged_io/backends/macos_xpc.mm
++++ b/src/privileged_io/backends/macos_xpc.mm
+@@ -124,8 +124,14 @@
+             ? RpiImagerWriterServiceName
+             : [NSString stringWithUTF8String:opts.mach_service_name.c_str()];
+ 
+-        NSXPCConnection* conn =
+-            [[NSXPCConnection alloc] initWithMachServiceName:serviceName options:0];
++        NSString* requirement = RpiImagerMacPortsPeerRequirement(@"writer");
++        if (!requirement) {
++            NSLog(@"rpi-imager: missing or invalid MacPorts writer trust record");
++            return nil;
++        }
++        NSXPCConnection* conn = [[NSXPCConnection alloc]
++            initWithMachServiceName:serviceName options:NSXPCConnectionPrivileged];
++        [conn setCodeSigningRequirement:requirement];
+         conn.remoteObjectInterface =
+             [NSXPCInterface interfaceWithProtocol:@protocol(RpiImagerWriterProtocol)];
+ 
+@@ -173,33 +179,33 @@
+ 
+ namespace {
+ 
+-// An unsigned build shares the installed app's bundle identifier, and is
+-// refused by its helper. That is not a registration to repair, and
+-// unregistering from here would take the installed app's helper with it.
+-bool selfIsTeamSigned() {
++// Only the installed MacPorts build may repair its daemon registration.
++bool selfMatchesMacPortsRequirement() {
++    NSString* requirementText = RpiImagerMacPortsPeerRequirement(@"app");
++    if (!requirementText) {
++        return false;
++    }
++    SecRequirementRef requirement = NULL;
++    if (SecRequirementCreateWithString((__bridge CFStringRef)requirementText,
++            kSecCSDefaultFlags, &requirement) != errSecSuccess) {
++        return false;
++    }
+     SecCodeRef self = NULL;
+-    if (SecCodeCopySelf(kSecCSDefaultFlags, &self) != errSecSuccess || !self) {
+-        return false;
+-    }
+-    CFDictionaryRef info = NULL;
+-    const OSStatus status = SecCodeCopySigningInformation(
+-        self, kSecCSSigningInformation, &info);
+-    CFRelease(self);
+-    if (status != errSecSuccess || !info) {
+-        return false;
+-    }
+-    const bool signed_by_team =
+-        CFDictionaryGetValue(info, kSecCodeInfoTeamIdentifier) != NULL;
+-    CFRelease(info);
+-    return signed_by_team;
++    bool trusted = false;
++    if (SecCodeCopySelf(kSecCSDefaultFlags, &self) == errSecSuccess && self) {
++        trusted = SecCodeCheckValidity(self, kSecCSDefaultFlags, requirement) == errSecSuccess;
++        CFRelease(self);
++    }
++    CFRelease(requirement);
++    return trusted;
+ }
+ 
+ // macOS says the helper is enabled, yet nothing answers.
+ proto::HelperState stateWhenSilent() {
+     if (@available(macOS 13.0, *)) {
+         SMAppService* svc = [SMAppService daemonServiceWithPlistName:
+-            @"com.raspberrypi.rpi-imager.writer.plist"];
+-        if (svc && svc.status == SMAppServiceStatusEnabled && selfIsTeamSigned()) {
++            [RpiImagerWriterServiceName stringByAppendingString:@".plist"]];
++        if (svc && svc.status == SMAppServiceStatusEnabled && selfMatchesMacPortsRequirement()) {
+             return proto::HELPER_STATE_INSTALLED_UNRESPONSIVE;
+         }
+     }
+@@ -227,7 +233,7 @@
+         pre_status.set_client_version("phase-1b-poc");
+         if (@available(macOS 13.0, *)) {
+             SMAppService* svc = [SMAppService daemonServiceWithPlistName:
+-                @"com.raspberrypi.rpi-imager.writer.plist"];
++                [RpiImagerWriterServiceName stringByAppendingString:@".plist"]];
+             if (svc) {
+                 switch (svc.status) {
+                     case SMAppServiceStatusNotRegistered:
+@@ -333,7 +339,7 @@
+     @autoreleasepool {
+         if (@available(macOS 13.0, *)) {
+             SMAppService* service = [SMAppService daemonServiceWithPlistName:
+-                @"com.raspberrypi.rpi-imager.writer.plist"];
++                [RpiImagerWriterServiceName stringByAppendingString:@".plist"]];
+             if (!service) {
+                 return Result<void>::failure(makeError(
+                     proto::ERROR_HELPER_INSTALL_REJECTED,
+@@ -366,7 +372,7 @@
+     @autoreleasepool {
+         if (@available(macOS 13.0, *)) {
+             SMAppService* service = [SMAppService daemonServiceWithPlistName:
+-                @"com.raspberrypi.rpi-imager.writer.plist"];
++                [RpiImagerWriterServiceName stringByAppendingString:@".plist"]];
+             if (!service) {
+                 // Treat "no plist" as already-uninstalled.
+                 return Result<void>::success();
+--- a/src/writer/CMakeLists.txt
++++ b/src/writer/CMakeLists.txt
+@@ -254,7 +254,7 @@
+ set(RPI_IMAGER_WRITER_PATH "${CMAKE_BINARY_DIR}/rpi-imager-writer")
+ configure_file(
+     "${CMAKE_CURRENT_SOURCE_DIR}/dev/com.raspberrypi.rpi-imager.writer.plist.in"
+-    "${CMAKE_BINARY_DIR}/com.raspberrypi.rpi-imager.writer.plist"
++    "${CMAKE_BINARY_DIR}/org.macports.rpi-imager.writer.plist"
+     @ONLY
+ )
+ 
+@@ -273,8 +273,8 @@
+ #           com.raspberrypi.rpi-imager.writer.plist
+ #
+ # SMAppService.daemonServiceWithPlistName: looks up the plist by name in
+-# Contents/Library/LaunchDaemons/ relative to the calling bundle. Both the
+-# main app and the helper must be signed with the same Team ID.
++# Contents/Library/LaunchDaemons/ relative to the calling bundle. MacPorts
++# signs the app and writer ad hoc and records their final CodeDirectory hashes.
+ 
+ set(_smapp_plist_in
+     "${CMAKE_CURRENT_SOURCE_DIR}/com.raspberrypi.rpi-imager.writer.plist.in")
+@@ -289,7 +289,7 @@
+ set(_app_bundle_helper_path
+     "${CMAKE_BINARY_DIR}/rpi-imager.app/Contents/MacOS/rpi-imager-writer")
+ set(_app_bundle_smapp_plist
+-    "${CMAKE_BINARY_DIR}/rpi-imager.app/Contents/Library/LaunchDaemons/com.raspberrypi.rpi-imager.writer.plist")
++    "${CMAKE_BINARY_DIR}/rpi-imager.app/Contents/Library/LaunchDaemons/org.macports.rpi-imager.writer.plist")
+ 
+ # Note: the actual `add_custom_command` that copies the helper + plist
+ # into the main app's bundle lives in src/CMakeLists.txt, because the
+--- a/src/writer/Info.plist.in
++++ b/src/writer/Info.plist.in
+@@ -13,7 +13,7 @@
+ <plist version="1.0">
+ <dict>
+     <key>CFBundleIdentifier</key>
+-    <string>com.raspberrypi.rpi-imager.writer</string>
++    <string>org.macports.rpi-imager.writer</string>
+ 
+     <key>CFBundleName</key>
+     <string>Raspberry Pi Imager Privileged Helper</string>
+--- a/src/writer/com.raspberrypi.rpi-imager.writer.plist.in
++++ b/src/writer/com.raspberrypi.rpi-imager.writer.plist.in
+@@ -3,21 +3,21 @@
+   Production SMAppService daemon plist.
+ 
+   Installed at:
+-    RpiImager.app/Contents/Library/LaunchDaemons/com.raspberrypi.rpi-imager.writer.plist
++    RpiImager.app/Contents/Library/LaunchDaemons/org.macports.rpi-imager.writer.plist
+ 
+   Loaded by SMAppService when the main app calls
+-  [SMAppService daemonServiceWithPlistName:@"com.raspberrypi.rpi-imager.writer.plist"]
++  [SMAppService daemonServiceWithPlistName:@"org.macports.rpi-imager.writer.plist"]
+   followed by registerAndReturnError:.
+ 
+   Both the daemon plist's `Label` and the helper binary's embedded
+-  CFBundleIdentifier must equal "com.raspberrypi.rpi-imager.writer".
+-  Both must also be signed by the same Team ID as the main app.
++  CFBundleIdentifier must equal "org.macports.rpi-imager.writer".
++  MacPorts signs the app and writer ad hoc and pins both CodeDirectory hashes.
+ -->
+ <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+ <plist version="1.0">
+ <dict>
+     <key>Label</key>
+-    <string>com.raspberrypi.rpi-imager.writer</string>
++    <string>org.macports.rpi-imager.writer</string>
+ 
+     <!--
+       Path to the helper binary, relative to the bundle root. SMAppService
+@@ -34,7 +34,7 @@
+     -->
+     <key>MachServices</key>
+     <dict>
+-        <key>com.raspberrypi.rpi-imager.writer</key>
++        <key>org.macports.rpi-imager.writer</key>
+         <true/>
+     </dict>
+ 
+--- a/src/writer/dev/com.raspberrypi.rpi-imager.writer.plist.in
++++ b/src/writer/dev/com.raspberrypi.rpi-imager.writer.plist.in
+@@ -17,13 +17,13 @@
+   the helper honour RPI_IMAGER_WRITER_DEV below.
+ 
+   Install:
+-    cp build/com.raspberrypi.rpi-imager.writer.plist \
++    cp build/org.macports.rpi-imager.writer.plist \
+        ~/Library/LaunchAgents/
+-    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.raspberrypi.rpi-imager.writer.plist
++    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.macports.rpi-imager.writer.plist
+ 
+   Uninstall:
+-    launchctl bootout gui/$(id -u)/com.raspberrypi.rpi-imager.writer
+-    rm ~/Library/LaunchAgents/com.raspberrypi.rpi-imager.writer.plist
++    launchctl bootout gui/$(id -u)/org.macports.rpi-imager.writer
++    rm ~/Library/LaunchAgents/org.macports.rpi-imager.writer.plist
+ 
+   This is the EQUIVALENT of what SMAppService.register() does at install
+   time for the production app bundle.
+@@ -31,7 +31,7 @@
+ <plist version="1.0">
+ <dict>
+     <key>Label</key>
+-    <string>com.raspberrypi.rpi-imager.writer</string>
++    <string>org.macports.rpi-imager.writer</string>
+ 
+     <key>ProgramArguments</key>
+     <array>
+@@ -42,7 +42,7 @@
+          connection arrives and exits according to its idle policy. -->
+     <key>MachServices</key>
+     <dict>
+-        <key>com.raspberrypi.rpi-imager.writer</key>
++        <key>org.macports.rpi-imager.writer</key>
+         <true/>
+     </dict>
+ 
+--- a/src/writer/server/mac/RpiImagerWriterProtocol.h
++++ b/src/writer/server/mac/RpiImagerWriterProtocol.h
+@@ -23,6 +23,10 @@
+ // via SMAppService; development can launchctl-bootstrap a hand-written
+ // plist (see writer/dev/<name>.plist).
+ extern NSString* const RpiImagerWriterServiceName;
++
++// Return a requirement composed of CodeDirectory hashes from the package's
++// protected trust record. The record has separate app and writer entries.
++FOUNDATION_EXPORT NSString* _Nullable RpiImagerMacPortsPeerRequirement(NSString* peer);
+ 
+ // Helper -> client one-way notification surface. The helper invokes
+ // this on the connection's exportedObject when DiskArbitration sees
+--- a/src/writer/server/mac/RpiImagerWriterProtocol.m
++++ b/src/writer/server/mac/RpiImagerWriterProtocol.m
+@@ -6,4 +6,88 @@
+ 
+ #import "RpiImagerWriterProtocol.h"
+ 
+-NSString* const RpiImagerWriterServiceName = @"com.raspberrypi.rpi-imager.writer";
++#include <errno.h>
++#include <fcntl.h>
++#include <sys/acl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++NSString* const RpiImagerWriterServiceName = @"org.macports.rpi-imager.writer";
++
++static BOOL trustedFileDescriptor(int fd, mode_t type) {
++    struct stat info;
++    if (fstat(fd, &info) != 0 || (info.st_mode & S_IFMT) != type ||
++        info.st_uid != 0 || (info.st_mode & (S_IWGRP | S_IWOTH))) {
++        return NO;
++    }
++
++    // An extended ACL can grant write or rename access despite the mode bits.
++    acl_t acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
++    if (!acl) {
++        return errno == ENOENT;
++    }
++    acl_free(acl);
++    return NO;
++}
++
++static NSData* readMacPortsTrustRecord(void) {
++    NSArray<NSString*>* parts = [@"@MACPORTS_XPC_TRUST_FILE@" pathComponents];
++    int fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++    if (fd < 0) {
++        return nil;
++    }
++    if (!trustedFileDescriptor(fd, S_IFDIR)) {
++        close(fd);
++        return nil;
++    }
++
++    // Open relative to each verified directory. Reject symlinks and files
++    // that can be replaced by an unprivileged user.
++    for (NSUInteger i = 1; i < parts.count; ++i) {
++        const BOOL last = i == parts.count - 1;
++        const int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW |
++            (last ? O_NONBLOCK : O_DIRECTORY);
++        const int next = openat(fd, parts[i].fileSystemRepresentation, flags);
++        close(fd);
++        if (next < 0) {
++            return nil;
++        }
++        fd = next;
++        if (!trustedFileDescriptor(fd, last ? S_IFREG : S_IFDIR)) {
++            close(fd);
++            return nil;
++        }
++    }
++
++    NSFileHandle* file = [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
++    NSData* data = [file readDataUpToLength:4096 error:NULL];
++    return data.length < 4096 ? data : nil;
++}
++
++NSString* RpiImagerMacPortsPeerRequirement(NSString* peer) {
++    NSData* data = readMacPortsTrustRecord();
++    if (!data.length) {
++        return nil;
++    }
++    id plist = [NSPropertyListSerialization propertyListWithData:data
++        options:NSPropertyListImmutable format:NULL error:NULL];
++    if (![plist isKindOfClass:NSDictionary.class]) {
++        return nil;
++    }
++    id hashes = ((NSDictionary*)plist)[peer];
++    if (![hashes isKindOfClass:NSArray.class] || [hashes count] == 0) {
++        return nil;
++    }
++
++    NSCharacterSet* nonHex =
++        [[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"] invertedSet];
++    NSMutableArray<NSString*>* requirements = [NSMutableArray array];
++    for (id hash in hashes) {
++        if (![hash isKindOfClass:NSString.class] || [hash length] != 40 ||
++            [hash rangeOfCharacterFromSet:nonHex].location != NSNotFound) {
++            return nil;
++        }
++        [requirements addObject:[NSString stringWithFormat:@"cdhash H\"%@\"", hash]];
++    }
++    return [requirements componentsJoinedByString:@" or "];
++}
+--- a/src/writer/server/mac/service_impl.mm
++++ b/src/writer/server/mac/service_impl.mm
+@@ -753,30 +753,14 @@
+     return out;
+ }
+ 
+-// SECURITY: pin the set of clients allowed to connect to this helper.
+-//
+-// Without this check, any local process that knows our Mach service
+-// name could connect and call writeAt against /dev/disk0. Since the
+-// helper runs as root (when installed via SMAppService.daemon), that
+-// is a local privilege escalation vector.
+-//
+-// We require the connecting client to:
+-//   * be Apple-signed (anchor apple generic),
+-//   * use the Developer ID intermediate (cert 1 field 1.2.840.113635.100.6.2.6),
+-//   * be signed by Raspberry Pi LTD's Team ID (8RDZTRXE62),
+-//   * have bundle identifier "com.raspberrypi.rpi-imager".
+-//
+-// Any of these failing rejects the connection. Dev builds set
+-// RPI_IMAGER_WRITER_DEV=1 in the launchctl environment to skip this
+-// check; that path MUST NOT be reachable in production deployments.
+-NSString* const kClientRequirement =
+-    @"anchor apple generic"
+-    @" and identifier \"com.raspberrypi.rpi-imager\""
+-    @" and certificate 1[field.1.2.840.113635.100.6.2.6] /* Developer ID intermediate */"
+-    @" and certificate leaf[field.1.2.840.113635.100.6.1.13] /* Developer ID leaf */"
+-    @" and certificate leaf[subject.OU] = \"8RDZTRXE62\"";
+-
++// Authenticate the live client against the installed MacPorts app's code hash.
+ bool clientPassesRequirement(NSXPCConnection* connection) {
++    NSString* requirementText = RpiImagerMacPortsPeerRequirement(@"app");
++    if (!requirementText) {
++        os_log_error(OS_LOG_DEFAULT, "rpi-imager-writer: missing or invalid MacPorts app trust record");
++        return false;
++    }
++
+     audit_token_t token = connection.auditToken;
+     NSData* tokenData = [NSData dataWithBytes:&token length:sizeof(token)];
+ 
+@@ -799,7 +783,7 @@
+ 
+     SecRequirementRef req = NULL;
+     OSStatus reqStatus = SecRequirementCreateWithString(
+-        (__bridge CFStringRef)kClientRequirement,
++        (__bridge CFStringRef)requirementText,
+         kSecCSDefaultFlags,
+         &req);
+     if (reqStatus != errSecSuccess || !req) {

@@ -5,10 +5,10 @@ PortGroup           github 1.0
 PortGroup           cmake 1.1
 PortGroup           qt6 1.0
 
-github.setup        raspberrypi rpi-imager 2.0.12 v
+github.setup        raspberrypi rpi-imager 2.1.0 v
 github.tarball_from releases
 revision            0
-categories          sysutil aqua
+categories          sysutils aqua
 maintainers         {i0ntempest @i0ntempest} openmaintainer
 license             Apache-2
 
@@ -18,15 +18,13 @@ long_description    ${name} is ${description} Utility, a user-friendly tool for 
 
 homepage            https://www.raspberrypi.com/software/
 
-checksums           rmd160  3f2e4599ef792964814d08503c52bd068d6db38e \
-                    sha256  7010d7453b0ecfa1ef01546c9f651ec1eec66d7a3f1abf1fb4400ecbdbc66b39 \
-                    size    5635184
-
 distname            ${github.project}_${version}.orig
 use_xz              yes
-extract.rename      yes
+checksums           rmd160  9971a8ab59f0846fe933575d3bf3e43edebf77c7 \
+                    sha256  9f0602f2df160b1bfc0e1d3a9c9d4c7d955655c66a4c67ea89d7eab5ef0010fd \
+                    size    5891896
 
-worksrcdir          ${worksrcdir}/src
+worksrcdir          ${github.project}-${version}/src
 cmake.build_type    Release
 
 qt6.blacklist       {< 6.9}
@@ -45,20 +43,27 @@ depends_build-append \
 depends_run-append  port:python${python_version}
 depends_lib-append  port:libarchive \
                     port:libusb \
+                    port:protobuf3-cpp \
                     port:xz \
                     port:zlib \
                     port:zstd
 
-# disable calling of macdeployqt and allow externally linked libs
-# disable timezone and country list downloading
+# Use MacPorts libraries, bundled timezone data, and the MacPorts writer identity.
 patchfiles-append   patch-no-macdeployqt.diff \
                     patch-use-system-libs.diff \
-                    patch-bundled-timezones.diff
+                    patch-bundled-timezones.diff \
+                    patch-macos-macports-xpc.diff \
+                    patch-packaged-protobuf.diff
 patch.args          -p2
 
+set xpc_trust_file  ${prefix}/etc/${name}-xpc.plist
+
 post-patch {
+    reinplace "s|@MACPORTS_XPC_TRUST_FILE@|${xpc_trust_file}|g" \
+        writer/server/mac/RpiImagerWriterProtocol.m
     reinplace "s|0.0.0-unknown|${github.tag_prefix}${version}|" cmake/GenerateVersion.cmake
-    reinplace "s|CMAKE_OSX_DEPLOYMENT_TARGET \"13\"|CMAKE_OSX_DEPLOYMENT_TARGET \"[lindex [split ${macosx_deployment_target} .] 0]\"|" CMakeLists.txt
+    # Let the CMake PortGroup set the deployment target.
+    reinplace {s|set(CMAKE_OSX_DEPLOYMENT_TARGET "14.4" CACHE STRING "" FORCE)|set(CMAKE_OSX_DEPLOYMENT_TARGET "14.4" CACHE STRING "")|} CMakeLists.txt
     reinplace "s|security/Authorization.h|Security/Authorization.h|g" mac/macfile.cpp
     reinplace "s|#!/usr/bin/env python3|#!${prefix}/bin/python${python_branch}|" {*}[glob ${worksrcpath}/../doc/*/*.py]
 }
@@ -66,17 +71,54 @@ post-patch {
 
 configure.args-append \
                     -DQt6_ROOT=${qt6.dir} \
-                    -DIMAGER_SIGNED_APP=ON \
-                    -DIMAGER_SIGNING_IDENTITY=- \
-                    -DVERBOSE_CONFIGURE=ON \
+                    -DProtobuf_DIR=${prefix}/lib/cmake/protobuf \
+                    -DPKG_CONFIG_EXECUTABLE=${prefix}/bin/pkg-config \
                     -DGENERATE_COUNTRIES_FROM_REGDB=OFF \
                     -DGENERATE_TIMEZONES_FROM_IANA=OFF \
                     -DIMAGER_BUNDLE_QT=OFF \
                     -DIMAGER_USE_SYSTEM_DEPS=ON
 
+destroot.clean      yes
 destroot {
     set appname [exec /usr/libexec/PlistBuddy -c {Print :CFBundleName} ${build.dir}/${github.project}.app/Contents/Info.plist]
-    copy ${build.dir}/${github.project}.app ${destroot}${applications_dir}/${appname}.app
+    set app ${destroot}${applications_dir}/${appname}.app
+    set client ${app}/Contents/MacOS/${github.project}
+    set writer ${app}/Contents/MacOS/${github.project}-writer
+    exec /usr/bin/ditto --noextattr --norsrc ${build.dir}/${github.project}.app ${app}
+
+    # Seal the writer first, then refresh the SBOM before sealing the app.
+    system "/usr/bin/codesign --force --sign - --timestamp=none --options runtime [shellescape ${writer}]"
+    exec ${prefix}/bin/cmake \
+        -DSBOM_INPUTS=${build.dir}/sbom/sbom-inputs.cmake \
+        -DSBOM_HASH_ROOT=${app} \
+        -DSBOM_SCAN_ROOT=${app}/Contents \
+        -DSBOM_COPY_DIRS=${app}/Contents/Resources/sbom \
+        "-DSBOM_HASH_EXCLUDE=Contents/MacOS/${github.project};Contents/_CodeSignature/CodeResources" \
+        -DSBOM_LIFECYCLE=post-build -P ${worksrcpath}/cmake/GenerateSbom.cmake
+    system "/usr/bin/codesign --force --sign - --timestamp=none --options runtime --entitlements [shellescape ${worksrcpath}/mac/rpi-imager.entitlements] [shellescape ${app}]"
+    exec /usr/bin/codesign --verify --deep --strict ${app}
+
+    # Record the final ad-hoc identities for both peers, including all slices.
+    set trust [open ${destroot}${xpc_trust_file} w]
+    try {
+        puts $trust {<?xml version="1.0" encoding="UTF-8"?>}
+        puts $trust {<plist version="1.0"><dict>}
+        foreach {peer executable} [list app ${client} writer ${writer}] {
+            puts $trust "<key>${peer}</key><array>"
+            foreach arch [exec /usr/bin/lipo -archs ${executable}] {
+                set requirement [exec /usr/bin/codesign -d -r- --arch ${arch} ${executable} 2>@1]
+                if {![regexp {(?m)^#? *designated => cdhash H"([0-9a-fA-F]{40})" *$} ${requirement} -> hash]} {
+                    error "No ad-hoc CodeDirectory hash for ${peer} (${arch})"
+                }
+                puts $trust "<string>[string tolower ${hash}]</string>"
+            }
+            puts $trust {</array>}
+        }
+        puts $trust {</dict></plist>}
+    } finally {
+        close $trust
+    }
+    file attributes ${destroot}${xpc_trust_file} -permissions 0644
     # cli interface
     set cli_wrapper ${destroot}${prefix}/bin/${github.project}
     set wrapper_fd [open ${cli_wrapper} w]
