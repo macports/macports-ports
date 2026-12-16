@@ -224,8 +224,8 @@ proc legacysupport::legacysupport_proc {option action args} {
 
 # Reconfigure if any options are explicitly set
 option_proc legacysupport.newest_darwin_requires_legacy legacysupport::legacysupport_proc
-option_proc legacysupport.legacysupport.use_mp_libcxx   legacysupport::legacysupport_proc
-option_proc legacysupport.legacysupport.use_static      legacysupport::legacysupport_proc
+option_proc legacysupport.use_mp_libcxx   legacysupport::legacysupport_proc
+option_proc legacysupport.use_static      legacysupport::legacysupport_proc
 
 # see https://trac.macports.org/ticket/59832
 post-destroot {
