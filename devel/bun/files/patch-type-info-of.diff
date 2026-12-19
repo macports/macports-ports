@@ -1,8 +1,9 @@
 Rust 1.99 removed the free function `core::mem::type_info::of` (TypeId::of
-without the 'static bound). Homebrew's bun 1.4.3 build, which does compile
-std from the rust library sources, fails on the same calls. Restore that
-helper with the intrinsic the old function used, so lifetime-carrying field
-types still reflect.
+without the 'static bound). Restore that helper with the intrinsic the old
+function used, so lifetime-carrying field types still reflect. MacPorts rustc
+1.100.1 also ICEs while const-evaluating `type_info::Type::of`
+(write_type_info / FieldsShape::offset); drop that kind check and take the
+field count from TypeId::fields instead.
 --- src/collections/lib.rs.orig
 +++ src/collections/lib.rs
 @@ -2,13 +2,14 @@
@@ -14,7 +15,7 @@ types still reflect.
      unsized_const_params,
      const_cmp,
      const_trait_impl,
-     allocator_api
+     core_io_borrowed_buf
  )]
 -#![allow(incomplete_features)]
 +#![allow(incomplete_features, internal_features)]
@@ -23,15 +24,15 @@ types still reflect.
  pub mod hive_array;
 --- src/collections/multi_array_list.rs.orig
 +++ src/collections/multi_array_list.rs
-@@ -47,7 +47,6 @@
- 
+@@ -42,7 +42,6 @@
  use core::alloc::Layout;
+ use core::cmp::Ordering;
  use core::marker::PhantomData;
 -use core::mem::type_info;
  use core::mem::{ManuallyDrop, MaybeUninit};
  use core::ptr::{self, NonNull};
  use std::alloc::{Allocator, Global};
-@@ -253,9 +252,14 @@
+@@ -211,10 +210,15 @@
  
  // The reflection methods on `TypeId` are compile-time-only functions: they can
  // be called from a `const` item or an inline `const { }` block, not from a
@@ -45,20 +46,27 @@ types still reflect.
 +const fn type_info_of<T: ?Sized>() -> core::any::TypeId {
 +    const { core::intrinsics::type_id::<T>() }
 +}
-+
  
++
  /// Column-layout sort key for a field of `size` bytes within a struct of
  /// alignment `struct_align`.
-@@ -318,7 +322,7 @@
-     /// fields cannot sum past `size_of::<T>()`). A single-variant enum with an
-     /// explicit `#[repr(int)]` still passes; its tag would never be written.
+ ///
+@@ -269,11 +273,12 @@
+     /// Number of fields in `T`; const-panics unless `T` is a struct. A tuple
+     /// crashes rustc in `Type::of` instead (rust-lang/rust#165150).
      const COUNT: usize = {
--        let id = type_info::of::<T>();
-+        let id = type_info_of::<T>();
++        let n = type_info_of::<T>().fields(0);
          assert!(
-             id.variants() == 1,
+-            matches!(type_info::Type::of::<T>().kind, type_info::TypeKind::Struct),
++            n > 0,
              "MultiArrayList<T>: T must be a struct with named fields",
-@@ -352,7 +356,7 @@
+         );
+-        type_info::of::<T>().fields(0)
++        n
+     };
+     const ALIGN: usize = core::mem::align_of::<T>();
+ 
+@@ -284,7 +289,7 @@
  
      /// `[FieldMeta; COUNT]` in declaration order.
      const META: [FieldMeta; MAX_FIELDS] = {
@@ -67,7 +75,7 @@ types still reflect.
          let n = Self::COUNT;
          assert!(
              n <= MAX_FIELDS,
-@@ -443,7 +447,7 @@
+@@ -373,7 +378,7 @@
      #[cfg(test)]
      const fn index_of<const NAME: &'static str>() -> usize {
          const {
@@ -76,8 +84,8 @@ types still reflect.
              let mut i = 0;
              while i < Self::COUNT {
                  if const_str_eq(id.field(0, i).name(), NAME) {
-@@ -466,12 +470,12 @@
-     /// rejected.
+@@ -389,13 +394,13 @@
+     /// Const-panics unless field `NAME` exists and has type `F`.
      const fn check<const NAME: &'static str, F>() -> usize {
          const {
 -            let id = type_info::of::<T>();
@@ -86,8 +94,9 @@ types still reflect.
              while i < Self::COUNT {
                  let f = id.field(0, i);
                  if const_str_eq(f.name(), NAME) {
--                    if !(f.type_id() == type_info::of::<F>()) {
-+                    if !(f.type_id() == type_info_of::<F>()) {
-                         assert!(
-                             Self::META[i].size == core::mem::size_of::<F>(),
-                             "MultiArrayList: column type does not match field type",
+                     assert!(
+-                        f.type_id() == type_info::of::<F>(),
++                        f.type_id() == type_info_of::<F>(),
+                         "MultiArrayList: column type does not match field type",
+                     );
+                     break;
