@@ -1,0 +1,208 @@
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index 09db7879..ce1930cd 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -103,6 +103,7 @@ impl SheetApp {
+             bring_forward: false,
+             open_switch_windows: false,
+             ui_window: None,
++            formula_bar_live_lines: None,
+             parked: HashMap::new(),
+             native_windows: false,
+             arrange_windows: None,
+diff --git a/crates/ui-egui/src/app/commands.rs b/crates/ui-egui/src/app/commands.rs
+index f723a132..c9f78dc2 100644
+--- a/crates/ui-egui/src/app/commands.rs
++++ b/crates/ui-egui/src/app/commands.rs
+@@ -266,12 +266,17 @@ impl SheetApp {
+                 if let Some(lines) = p.get("lines").and_then(Json::as_u64) {
+                     let lines = usize::try_from(lines).unwrap_or(usize::MAX).clamp(1, crate::formula_bar::MAX_DRAG_LINES);
+                     self.ui.formula_bar_expanded = lines > 1;
++                    self.formula_bar_live_lines = (lines > 1).then_some(lines);
+                     if lines > 1 {
+                         self.ui.formula_bar_lines = lines;
+                     }
+                     Ok(json!({"on": self.ui.formula_bar_expanded, "lines": self.ui.formula_bar_lines}))
+                 } else {
+-                    self.ui.formula_bar_expanded = p.get("on").and_then(Json::as_bool).unwrap_or(!self.ui.formula_bar_expanded);
++                    let on = p.get("on").and_then(Json::as_bool).unwrap_or(!self.ui.formula_bar_expanded);
++                    if on != self.ui.formula_bar_expanded {
++                        self.ui.formula_bar_expanded = on;
++                        self.formula_bar_live_lines = on.then_some(self.ui.formula_bar_lines);
++                    }
+                     Ok(json!({"on": self.ui.formula_bar_expanded}))
+                 }
+             }
+diff --git a/crates/ui-egui/src/formula_bar.rs b/crates/ui-egui/src/formula_bar.rs
+index 181067c7..4a0b67b6 100644
+--- a/crates/ui-egui/src/formula_bar.rs
++++ b/crates/ui-egui/src/formula_bar.rs
+@@ -72,14 +72,15 @@ impl Default for BarLayout {
+ }
+ 
+ impl BarLayout {
+-    /// Returns the stable widget id used for the formula-bar layout state.
+-    pub fn id() -> egui::Id {
+-        egui::Id::unique("formula_bar.layout")
++    /// The layout belongs to the workbook window, which can move to another viewport when
++    /// the root window closes. Context data is shared by all viewports (#3614).
++    pub fn id(window: Option<u64>) -> egui::Id {
++        egui::Id::unique(("formula_bar.layout", window))
+     }
+ 
+-    /// Last frame's layout.
+-    pub fn get(ctx: &egui::Context) -> BarLayout {
+-        ctx.data(|d| d.get_temp(Self::id())).unwrap_or_default()
++    /// Last frame's layout for this workbook window.
++    pub fn get(ctx: &egui::Context, window: Option<u64>) -> BarLayout {
++        ctx.data(|d| d.get_temp(Self::id(window))).unwrap_or_default()
+     }
+ }
+ 
+@@ -95,14 +96,19 @@ pub fn show(app: &mut SheetApp, ui: &mut egui::Ui) {
+     let t = Tokens::get(ui.ctx());
+     let font = theme::ui_font(13.0);
+     let row_h = ui.ctx().fonts_mut(|f| f.row_height(&font));
+-    let last = BarLayout::get(ui.ctx());
++    let window = app.ui_window();
++    let last = BarLayout::get(ui.ctx(), window);
+     // Height follows the content's line count (last frame's), 1 to MAX_LINES; expanded (the
+     // chevron), it is the height the bottom edge was dragged to. It eases only when that target
+     // changes.
+     let most = max_lines(ui.ctx().content_rect().height(), ui.available_rect_before_wrap().height(), row_h);
+-    let lines = if app.ui.formula_bar_expanded { app.ui.formula_bar_lines.clamp(1, most) } else { last.lines.clamp(1, MAX_LINES) };
++    let lines = if app.ui.formula_bar_expanded {
++        app.formula_bar_live_lines.unwrap_or(app.ui.formula_bar_lines).clamp(1, most)
++    } else {
++        last.lines.clamp(1, MAX_LINES)
++    };
+     let target = one_line(row_h) + (lines - 1) as f32 * row_h;
+-    let h = ui.ctx().animate_value_with_time(egui::Id::unique("formula_bar.height"), target, EASE_SECONDS);
++    let h = ui.ctx().animate_value_with_time(egui::Id::unique(("formula_bar.height", window)), target, EASE_SECONDS);
+     let mut layout = BarLayout { height: h, ..Default::default() };
+     let panel = egui::Panel::top("formula_bar")
+         .exact_size(h)
+@@ -200,12 +206,12 @@ pub fn show(app: &mut SheetApp, ui: &mut egui::Ui) {
+                 ui.allocate_space(vec2(avail, field.height()));
+                 let chevron = if app.ui.formula_bar_expanded { Icon::ChevronUp } else { Icon::Chevron };
+                 if crate::widgets::icon_button(ui, chevron, t.text_dim, "Expand formula bar", vec2(20.0, 24.0)).clicked() {
+-                    app.ui.formula_bar_expanded = !app.ui.formula_bar_expanded;
++                    app.run_or_alert("view.expandFormulaBar", json!({}));
+                 }
+             });
+         });
+     layout.handle = resize_handle(app, ui, panel.response.rect, row_h, most);
+-    ui.ctx().data_mut(|d| d.insert_temp(BarLayout::id(), layout));
++    ui.ctx().data_mut(|d| d.insert_temp(BarLayout::id(window), layout));
+ }
+ 
+ /// The most lines the bar takes in a window `window_h` tall with `room` left under the ribbon:
+@@ -230,7 +236,7 @@ fn dragged_lines(y: f32, top: f32, row_h: f32, most: usize) -> usize {
+ /// one step (one line collapses the bar).
+ fn resize_handle(app: &mut SheetApp, ui: &mut egui::Ui, bar: Rect, row_h: f32, most: usize) -> Rect {
+     let handle = Rect::from_x_y_ranges(bar.x_range(), (bar.bottom() - HANDLE)..=bar.bottom());
+-    let resp = ui.interact(handle, egui::Id::unique("formula_bar.resize"), Sense::drag());
++    let resp = ui.interact(handle, egui::Id::unique(("formula_bar.resize", app.ui_window())), Sense::drag());
+     let name = app.ui.language.tr("Resize formula bar");
+     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+     if resp.hovered() || resp.dragged() {
+@@ -239,21 +245,19 @@ fn resize_handle(app: &mut SheetApp, ui: &mut egui::Ui, bar: Rect, row_h: f32, m
+     // The state before the drag: the preview changes it, the release puts it back for the command.
+     let before = resp.id.with("before");
+     if resp.drag_started() {
+-        let state = (app.ui.formula_bar_expanded, app.ui.formula_bar_lines);
++        let state = (app.ui.formula_bar_expanded, app.formula_bar_live_lines);
+         ui.ctx().data_mut(|d| d.insert_temp(before, state));
+     }
+     if let Some(p) = resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.drag_stopped()) {
+         let lines = dragged_lines(p.y, bar.top(), row_h, most);
+         if resp.drag_stopped() {
+-            if let Some((expanded, kept)) = ui.ctx().data_mut(|d| d.remove_temp::<(bool, usize)>(before)) {
+-                (app.ui.formula_bar_expanded, app.ui.formula_bar_lines) = (expanded, kept);
++            if let Some((expanded, kept)) = ui.ctx().data_mut(|d| d.remove_temp::<(bool, Option<usize>)>(before)) {
++                (app.ui.formula_bar_expanded, app.formula_bar_live_lines) = (expanded, kept);
+             }
+             app.run_or_alert("view.expandFormulaBar", json!({"lines": lines}));
+         } else {
+             app.ui.formula_bar_expanded = lines > 1;
+-            if lines > 1 {
+-                app.ui.formula_bar_lines = lines;
+-            }
++            app.formula_bar_live_lines = (lines > 1).then_some(lines);
+             ui.ctx().request_repaint();
+         }
+     }
+diff --git a/crates/ui-egui/src/lib.rs b/crates/ui-egui/src/lib.rs
+index 9b53f41e..775872ee 100644
+--- a/crates/ui-egui/src/lib.rs
++++ b/crates/ui-egui/src/lib.rs
+@@ -118,9 +118,11 @@ pub struct UiState {
+     pub system_theme: bool,
+     pub ribbon_tab: String,
+     pub ribbon_collapsed: bool,
++    /// Whether the current workbook window's formula bar is manually expanded. Like the ribbon
++    /// tab, this is parked in `WindowUi` when another window is drawn or activated.
+     pub formula_bar_expanded: bool,
+-    /// Lines the expanded formula bar shows: the height its bottom edge was last dragged to.
+-    /// Expanding it again (the chevron, Ctrl+Shift+U) returns to that height.
++    /// Last height chosen by resizing a formula bar, in lines. All windows save this preference
++    /// and use it the next time their bar expands.
+     pub formula_bar_lines: usize,
+     pub status_bar: bool,
+     /// Motion in the UI: the selection outline glides to a new selection (View ▸ Animations).
+@@ -398,6 +400,9 @@ pub struct SheetApp {
+     pub(crate) open_switch_windows: bool,
+     /// The window whose interface state the per-window fields above hold (see [`WindowUi`]).
+     ui_window: Option<u64>,
++    /// Height of this window's current expansion or drag preview. Before its first expansion
++    /// a restored window uses the saved preference.
++    formula_bar_live_lines: Option<usize>,
+     /// The other windows' interface state, by window id.
+     parked: HashMap<u64, WindowUi>,
+     /// Each window is a native window of its own ([`doc_windows`] on the desktop): a window's
+diff --git a/crates/ui-egui/src/window_ui.rs b/crates/ui-egui/src/window_ui.rs
+index 138a49ba..4e858092 100644
+--- a/crates/ui-egui/src/window_ui.rs
++++ b/crates/ui-egui/src/window_ui.rs
+@@ -29,6 +29,9 @@ pub struct WindowUi {
+     /// The ribbon tab this window shows. A contextual tab depends on this window's selection, so
+     /// another window's frame must not reset it.
+     ribbon_tab: String,
++    /// The current expansion and its visible height stay with this window during other windows' paints.
++    formula_bar_expanded: bool,
++    formula_bar_live_lines: Option<usize>,
+     /// The status bar's Ready/Enter/Edit, which follows the window's cell draft.
+     mode: gridcraft_engine::Mode,
+     /// A key tip's control request waiting for the frame that draws this window's ribbon.
+@@ -37,7 +40,8 @@ pub struct WindowUi {
+ 
+ impl WindowUi {
+     /// A new window's state. The last border, fill and font colour picked carry over, as they are
+-    /// the user's recent choices rather than the window's; so does the ribbon tab.
++    /// the user's recent choices rather than the window's; so does the ribbon tab. The formula
++    /// bar starts collapsed and uses the shared height preference when expanded.
+     fn fresh(like: &grid::GridState, ribbon_tab: &str) -> WindowUi {
+         WindowUi {
+             ribbon_tab: ribbon_tab.to_string(),
+@@ -83,6 +87,8 @@ impl SheetApp {
+             tab_run,
+             open_switch_windows,
+             ribbon_tab,
++            formula_bar_expanded,
++            formula_bar_live_lines,
+             mode,
+             keytip_invoke_next,
+         } = w;
+@@ -100,6 +106,12 @@ impl SheetApp {
+         std::mem::swap(&mut self.tab_run, tab_run);
+         std::mem::swap(&mut self.open_switch_windows, open_switch_windows);
+         std::mem::swap(&mut self.ui.ribbon_tab, ribbon_tab);
++        // A restored, already-expanded bar may be parked before its first paint.
++        if self.ui.formula_bar_expanded {
++            self.formula_bar_live_lines.get_or_insert(self.ui.formula_bar_lines);
++        }
++        std::mem::swap(&mut self.ui.formula_bar_expanded, formula_bar_expanded);
++        std::mem::swap(&mut self.formula_bar_live_lines, formula_bar_live_lines);
+         std::mem::swap(&mut self.session.mode, mode);
+         std::mem::swap(&mut self.ui.keytip_invoke_next, keytip_invoke_next);
+     }
