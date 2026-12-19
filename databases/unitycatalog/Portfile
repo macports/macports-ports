@@ -1,0 +1,286 @@
+# -*- coding: utf-8; mode: tcl; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- vim:fenc=utf-8:ft=tcl:et:sw=4:ts=4:sts=4
+
+PortSystem          1.0
+PortGroup           java 1.0
+PortGroup           select 1.0
+
+name                unitycatalog
+categories          databases java
+maintainers         nomaintainer
+license             Apache-2
+supported_archs     noarch
+platforms           {darwin any}
+homepage            https://www.unitycatalog.io/
+
+description         Open, multi-modal catalog for data and AI
+long_description    Unity Catalog is an open source catalog for data and AI. \
+                    It governs tables, volumes, functions, and models through \
+                    an open REST API. This port builds the Unity Catalog server \
+                    and its command-line client, uc, and the Unity Catalog \
+                    connector for one Apache Spark version.
+
+set latestVersion   unitycatalog0.8
+
+# The Spark versions each line has a connector for, each with its Delta release.
+subport unitycatalog0.5 {
+    version         0.5.1
+    checksums       rmd160  38cb9e7ebfa3dfc3ddf617682160a1c194bc92d4 \
+                    sha256  3626e1ae4e658cd297b044ad2d9602d10c5e6eda0fe706ef1a7369c49e1bbce2 \
+                    size    20218282
+    set uc_spark    {4.0 4.2.0 4.1 4.2.0}
+}
+
+subport unitycatalog0.6 {
+    version         0.6.0
+    checksums       rmd160  fdf16e9c8c750e8536323c25eef0bc57b3733dcf \
+                    sha256  c1a66bac444ce23a472141f1d3c16f2ea7022d93d9537837315cfa71639faa0a \
+                    size    20340061
+    set uc_spark    {4.0 4.3.1 4.1 4.3.1 4.2 4.4.1}
+}
+
+subport unitycatalog0.7 {
+    version         0.7.0
+    checksums       rmd160  215631eaf4b51ac38b882274e74c0486f80c6ae6 \
+                    sha256  fc23df4b6617a1cf1f53e822b68b68490f5272912753b5a6fb76c1734d461800 \
+                    size    20533222
+    patchfiles      patch-LocalStorageLocationValidatorTest.diff
+    set uc_spark    {4.0 4.3.1 4.1 4.3.1 4.2 4.4.1}
+}
+
+subport unitycatalog0.8 {
+    version         0.8.0
+    checksums       rmd160  220a3aed60c77515702d19e4313e40281cea6ee0 \
+                    sha256  a68944339630bafc59214ec57ab49585f1a9533d50fe064cc62a05fc7660d2c7 \
+                    size    21587875
+    set uc_spark    {4.0 4.4.1 4.1 4.4.1 4.2 4.4.1 4.3 4.5.0}
+}
+
+subport unitycatalog_select {}
+
+if {${subport} eq ${name}} {
+    PortGroup       stub 1.0
+
+    set latest_line [string range ${latestVersion} [string length ${name}] end]
+    version         ${latest_line}.0
+    depends_run     port:${latestVersion}
+
+    livecheck.type  regex
+    livecheck.version ${latest_line}
+    livecheck.url   https://github.com/unitycatalog/unitycatalog.git/info/refs?service=git-upload-pack
+    livecheck.regex {refs/tags/v(\d+\.\d+)\.\d+}
+
+} elseif {${subport} eq "unitycatalog_select"} {
+    version         0.1
+    platforms       any
+
+    description     Common files for selecting the default Unity Catalog version
+    long_description \
+                    'port select' links unitycatalog-server and uc in \
+                    ${prefix}/bin to the selected Unity Catalog version.
+    homepage        https://www.macports.org/
+
+    distfiles
+    use_configure   no
+    build {}
+    destroot {
+        select::install unitycatalog ${filespath}/base
+        select::install unitycatalog ${filespath}/none
+    }
+
+    livecheck.type  none
+
+} else {
+    set ucline      [string range ${subport} [string length ${name}] end]
+
+    master_sites    https://github.com/unitycatalog/unitycatalog/archive/refs/tags/
+    distfiles       v${version}${extract.suffix}
+    dist_subdir     ${name}
+    worksrcdir      ${name}-${version}
+
+    java.version    17
+
+    depends_build-append \
+                    port:sbt
+    depends_run-append \
+                    port:unitycatalog_select
+
+    use_configure   no
+
+    select.group    unitycatalog
+    select.file     ${filespath}/${subport}
+
+    set ucdir       ${prefix}/share/${subport}
+    set datadir     ${prefix}/var/db/${subport}
+    set logdir      ${prefix}/var/log/${subport}
+    set svcuser     unitycatalog
+
+    add_users       ${svcuser} group=${svcuser} realname=Unity\ Catalog \
+                    shell=/usr/bin/false
+
+    set spark_variants {}
+    foreach {line delta} ${uc_spark} {
+        lappend spark_variants spark[string map {. {}} ${line}]
+    }
+    set spark_line  {}
+    set delta_version {}
+    foreach {line delta} ${uc_spark} {
+        set v spark[string map {. {}} ${line}]
+        variant ${v} conflicts {*}[lsearch -all -inline -not ${spark_variants} ${v}] \
+            description "Install the Unity Catalog connector for Apache Spark ${line}" "
+            depends_lib-append port:apache-spark-${line}
+        "
+        if {[variant_isset ${v}]} {
+            set spark_line ${line}
+            set delta_version ${delta}
+        }
+    }
+    if {${spark_line} eq ""} {
+        default_variants-append +spark41
+    }
+
+    proc sbt {args} {
+        global java.home prefix worksrcpath
+        system -W ${worksrcpath} "JAVA_HOME=${java.home} ${prefix}/bin/sbt \
+            -batch \
+            --java-home ${java.home} \
+            -Duser.home=${worksrcpath} \
+            -Dsbt.boot.directory=${worksrcpath}/.sbt/boot \
+            -Dsbt.global.base=${worksrcpath}/.sbt \
+            -Dsbt.ivy.home=${worksrcpath}/.ivy2 \
+            [join ${args}]"
+    }
+
+    build {
+        sbt createTarball
+        if {${spark_line} ne ""} {
+            sbt -DsparkVersion=${spark_line} -DdeltaVersion=${delta_version} \
+                spark/package \
+                {"export spark/Runtime/fullClasspathAsJars"} \
+                {"export spark/Test/managedClasspath"} \
+                > ${workpath}/spark-classpath.txt
+        }
+    }
+
+    test.run        yes
+    test {
+        sbt server/test cli/test
+    }
+
+    destroot {
+        set tarball [glob ${worksrcpath}/target/unitycatalog-*.tar.gz]
+        set stage ${workpath}/stage
+        xinstall -d ${stage}
+        system -W ${stage} "tar -xzf ${tarball}"
+
+        xinstall -d ${destroot}${ucdir}/jars ${destroot}${ucdir}/bin
+        foreach jar [glob ${stage}/jars/*.jar] {
+            xinstall -m 0644 ${jar} ${destroot}${ucdir}/jars
+        }
+
+        # Keep the upstream classpath order: it decides between duplicate jars.
+        set fp [open ${stage}/jars/classpath r]
+        set cp {}
+        foreach entry [split [string trim [read ${fp}]] :] {
+            lappend cp ${ucdir}/jars/[file tail ${entry}]
+        }
+        close ${fp}
+        set fp [open ${destroot}${ucdir}/jars/classpath w]
+        puts -nonewline ${fp} [join ${cp} :]
+        close ${fp}
+
+        file copy ${stage}/etc ${destroot}${ucdir}/etc
+
+        set fp [open ${destroot}${ucdir}/bin/unitycatalog-server w 0755]
+        puts ${fp} "#!/bin/sh"
+        puts ${fp} "UC_HOME=\"\${UNITYCATALOG_HOME:-\$HOME/.unitycatalog}\""
+        puts ${fp} "\[ -d \"\$UC_HOME/etc\" \] || { mkdir -p \"\$UC_HOME\" && cp -R ${ucdir}/etc \"\$UC_HOME/etc\"; } || exit 1"
+        puts ${fp} "cd \"\$UC_HOME\" || exit 1"
+        puts ${fp} "exec ${java.home}/bin/java -cp \"\$(cat ${ucdir}/jars/classpath)\" io.unitycatalog.server.UnityCatalogServer \"\$@\""
+        close ${fp}
+
+        set fp [open ${destroot}${ucdir}/bin/uc w 0755]
+        puts ${fp} "#!/bin/sh"
+        puts ${fp} "exec ${java.home}/bin/java -cp \"\$(cat ${ucdir}/jars/classpath)\" io.unitycatalog.cli.UnityCatalogCli \"\$@\""
+        close ${fp}
+
+        if {${spark_line} ne ""} {
+            # The connector's jars that Spark does not ship, and Delta's.
+            set jarname {(_2\.1[23])?-[0-9][^-]*(-[A-Za-z0-9]+)?\.jar$}
+            set sparkjars {}
+            foreach j [glob -tails -directory ${prefix}/share/apache-spark-${spark_line}/jars *.jar] {
+                lappend sparkjars [regsub ${jarname} ${j} {}]
+            }
+            set fp [open ${workpath}/spark-classpath.txt r]
+            set exports [lsearch -all -inline -glob [split [read ${fp}] \n] /*.jar*]
+            close ${fp}
+            xinstall -d ${destroot}${ucdir}/spark/jars
+            foreach jar [split [lindex ${exports} 0] :] {
+                if {[regsub ${jarname} [file tail ${jar}] {}] ni ${sparkjars}} {
+                    xinstall -m 0644 ${jar} ${destroot}${ucdir}/spark/jars
+                }
+            }
+            foreach jar [split [lindex ${exports} 1] :] {
+                if {[string match delta-* [file tail ${jar}]]} {
+                    xinstall -m 0644 ${jar} ${destroot}${ucdir}/spark/jars
+                }
+            }
+            set jars {}
+            foreach jar [lsort [glob -tails -directory ${destroot}${ucdir}/spark/jars *.jar]] {
+                lappend jars ${ucdir}/spark/jars/${jar}
+            }
+            set fp [open ${destroot}${ucdir}/spark/jars-list w]
+            puts -nonewline ${fp} [join ${jars} ,]
+            close ${fp}
+        }
+
+        set docdir ${prefix}/share/doc/${subport}
+        xinstall -d ${destroot}${docdir}
+        xinstall -m 0644 -W ${worksrcpath} LICENSE NOTICE README.md ${destroot}${docdir}
+
+        xinstall -d -m 0750 -o ${svcuser} -g ${svcuser} \
+            ${destroot}${datadir} ${destroot}${logdir}
+        destroot.keepdirs-append ${destroot}${datadir} ${destroot}${logdir}
+    }
+
+    startupitem.create      yes
+    startupitem.name        ${subport}
+    startupitem.user        ${svcuser}
+    startupitem.group       ${svcuser}
+    startupitem.executable  /usr/bin/env UNITYCATALOG_HOME=${datadir} \
+                            ${ucdir}/bin/unitycatalog-server
+    startupitem.logfile     ${logdir}/${subport}.log
+
+    notes "
+Make it the default unitycatalog-server and uc:
+
+    sudo port select --set unitycatalog ${subport}
+
+Start a server on http://localhost:8080 with its state in ~/.unitycatalog:
+
+    unitycatalog-server
+
+The service keeps its state in ${datadir}.
+The server listens on all network interfaces with authorization off. To
+turn it on, see etc/conf/server.properties in the state directory.
+"
+    if {${spark_line} ne ""} {
+        notes-append "
+With the server running, Spark ${spark_line} reads its tables through the
+installed connector:
+
+    ${prefix}/share/apache-spark-${spark_line}/bin/spark-sql \\
+        --jars \$(cat ${ucdir}/spark/jars-list) \\
+        --conf spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension \\
+        --conf spark.sql.catalog.spark_catalog=io.unitycatalog.spark.UCSingleCatalog \\
+        --conf spark.sql.catalog.unity=io.unitycatalog.spark.UCSingleCatalog \\
+        --conf spark.sql.catalog.unity.uri=http://localhost:8080 \\
+        --conf spark.sql.catalog.unity.token= \\
+        --conf spark.sql.defaultCatalog=unity
+"
+    }
+
+    set ucline_re   [string map {. {\.}} ${ucline}]
+    livecheck.type  regex
+    livecheck.url   https://github.com/unitycatalog/unitycatalog.git/info/refs?service=git-upload-pack
+    livecheck.regex "refs/tags/v(${ucline_re}\\.\\d+)"
+}
