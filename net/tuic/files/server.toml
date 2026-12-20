@@ -1,49 +1,53 @@
-# TUIC server configuration
-#
-# This example includes every non-deprecated option supported by TUIC 1.8.10.
-# Replace the UUID and password before exposing the service to a network. The
-# supplied configuration listens only on localhost.
+# TUIC server configuration for 2.5.0.
+# Replace the UUID and password before exposing the service to a network.
+# The supplied configuration listens only on localhost.
 
-# Logging level: trace, debug, info, warn, error, or off.
-log_level = "info"
-
-# UDP listen address.
-server = "127.0.0.1:8443"
-
-# Relative certificate/key paths and ACME state are resolved below this path.
+log_level = "info" # trace, debug, info, warn, error, or off
+server = "127.0.0.1:8443" # UDP listen address
+# Base directory for relative TLS and ECH paths, ACME state, and geodata cache.
 data_dir = "@PREFIX@/var/lib/tuic"
-
 udp_relay_ipv6 = true
 zero_rtt_handshake = false
-
-# Runtime: auto, multi_thread, or current_thread.
-tokio_runtime = "auto"
-dual_stack = true
+# Set to true with an IPv6 wildcard listener to also accept IPv4 connections.
+dual_stack = false
 auth_timeout = "3s"
-task_negotiation_timeout = "3s"
 gc_interval = "10s"
 gc_lifetime = "30s"
-max_external_packet_size = 1500
 stream_timeout = "1m"
+# These compatibility keys are accepted but unused in 2.5.0.
+# task_negotiation_timeout = "3s"
+# max_external_packet_size = 1500
 
-# ACL rules are evaluated in order. With an empty list, normal outbound
-# selection applies. See the commented examples near the end of this file.
-acl = []
+# Rules are evaluated in order after any legacy ACL entries. Targets can be
+# named outbounds, default, or reject. Remove the leading #s to try these rules.
+# rules = [
+#     "DOMAIN-SUFFIX,blocked.example.com,reject",
+#     "IP-CIDR,192.0.2.0/24,default,no-resolve",
+#     "MATCH,default",
+# ]
+# GEOIP and GEOSITE rules require the [geodata] files below.
 
 [users]
 # UUID = password
 "00000000-0000-0000-0000-000000000000" = "CHANGE_ME"
 
 [tls]
-# Generate a temporary self-signed certificate. For production, set this to
-# false and configure certificate/private_key or auto_ssl.
+# Use a temporary self-signed certificate for local testing. To serve a
+# persistent certificate, set self_sign = false and use files or ACME.
 self_sign = true
-certificate = ""
-private_key = ""
-alpn = []
-hostname = "localhost"
+certificate = "" # e.g. "fullchain.pem" under data_dir
+private_key = "" # e.g. "privkey.pem" under data_dir
+alpn = [] # e.g. ["h3"], matching the client
+hostname = "localhost" # Set to your public hostname for ACME.
 auto_ssl = false
 acme_email = ""
+acme_staging = false
+
+# Optional encrypted ClientHello (ECH), available with the Quiche backend.
+# Use binary ECHConfig and its raw key, separate from the certificate key.
+# [tls.ech]
+# config = "ech.config"
+# private_key = "ech.key"
 
 [log]
 format = "text" # text or json
@@ -51,74 +55,139 @@ compact = true
 # log_file = "@PREFIX@/var/log/tuic-server.log"
 log_rotation = "never" # never, hourly, or daily
 
-[quic]
+[backend]
+mode = "quinn" # quinn or quiche
+# Bytes. These shared settings override any backend-specific window settings.
+send_window = 20971520
+receive_window = 8388608
+
+[backend.quinn]
+# To set windows per backend, remove the matching shared keys above and
+# put send_window and receive_window in [backend.quinn] and/or [backend.quiche].
 initial_mtu = 1200
 min_mtu = 1200
 gso = true
 pmtu = true
-send_window = 16777216
-receive_window = 8388608
 max_idle_time = "30s"
-max_concurrent_streams = 1280
 
-[quic.congestion_control]
-# cubic, newreno, bbr, or bbr3.
+[backend.quinn.congestion_control]
+# cubic, newreno, bbr, bbr3, or bbr3-lfn.
 controller = "bbr"
-initial_window = 1048576
+initial_window = 1048576 # Bytes.
 
-[outbound.default]
-type = "direct"
-# v4first, v6first, v4only, or v6only.
-ip_mode = "v4first"
-bind_ipv4 = []
-bind_ipv6 = []
-# bind_device = "en0"
+[backend.quiche]
+# Used with mode = "quiche".
+max_idle_time = "30s"
+max_concurrent_bi_streams = 100
+max_concurrent_uni_streams = 100
+# Quiche early data is replayable. zero_rtt_handshake can also enable it.
+zero_rtt = false
+# Omit to use Quiche's default packet tracking limit.
+# max_outstanding_sent_packets = 10000
 
-[experimental]
-# Reject destinations in loopback and private networks by default.
+[backend.quiche.congestion_control]
+controller = "bbr"
+# Bytes, rounded down to whole send packets. Omit to use Quiche's default.
+# initial_window = 12000
+
+[security]
+prefer-post-quantum = true
+# Reject destinations in loopback and private networks.
 drop_loopback = true
 drop_private = true
 
-# Optional HTTP/3 camouflage. Uncomment the complete section to enable it.
-# [camouflage]
-# enabled = true
-# reverse_proxy_url = "https://127.0.0.1:443"
-# reverse_proxy_hostname = "example.com"
-# request_timeout = "10s"
-# skip_backend_tls_verify = false
+[experimental]
+# Early authentication and early application data can be replayed. Enabling
+# early_auth, handshake_buffer, or fast_handshake_recovery requires Quinn
+# and zero_rtt_handshake. Enabling handshake_copy also requires early_auth.
+early_auth = false
+# handshake_buffer = true
+# fast_handshake_recovery = true
+# handshake_copy = false
+handshake_copy_delay = "10ms" # 0ms queues the copy immediately.
 
-# Optional local REST API. Keep it on loopback and replace the secret.
-# [restful]
-# addr = "127.0.0.1:8443"
-# secret = "CHANGE_ME"
-# maximum_clients_per_user = 0
+[dns]
+# Use the system resolver, custom servers, or a preset (cloudflare, google,
+# or quad9, with an optional -tls or -https suffix).
+mode = "system"
+# For mode = "custom", use bare IPs or udp://, tcp://, tls://, or https:// URLs.
+# servers = ["https://1.1.1.1#cloudflare-dns.com"]
+stack_prefer = "v4first" # v4first, v6first, v4only, or v6only
+# timeout = "5s"
+# attempts = 2
 
-# Optional named direct outbound. ACL rules can select it by name.
+# Supply both v2ray database files to enable GEOIP and GEOSITE routing.
+# [geodata]
+# geosite = "@PREFIX@/var/lib/tuic/geosite.dat"
+# geoip = "@PREFIX@/var/lib/tuic/geoip.dat"
+
+[masquerade]
+# Optional HTTP/3 reverse proxy for non-TUIC requests.
+enabled = false
+upstream = "https://example.com"
+
+[restful]
+# Optional HTTP management API. Keep it on loopback and replace the secret
+# before enabling it. The secret is a bearer token.
+enabled = false
+addr = "127.0.0.1:13471"
+secret = "CHANGE_ME"
+maximum_clients_per_user = 0 # 0 means unlimited.
+
+[outbound.default]
+type = "direct"
+ip_mode = "v4first" # v4first, v6first, v4only, or v6only
+bind_ipv4 = [] # A single address or an array for round-robin selection.
+bind_ipv6 = []
+# bind_device = "en0"
+# tfo = true # TCP Fast Open, where supported by the OS.
+# routing_mark = 1 # Linux SO_MARK only.
+
+# A named direct outbound can be selected from rules (target prefer_v6).
 # [outbound.prefer_v6]
 # type = "direct"
 # ip_mode = "v6first"
-# bind_ipv4 = ["0.0.0.0"]
-# bind_ipv6 = ["::"]
-# bind_device = "en0"
 
-# Optional SOCKS5 outbound. UDP is dropped unless allow_udp is true; TUIC does
-# not send UDP through SOCKS5, so allowing it uses a direct path.
+# Optional SOCKS5 outbound. Enabling allow_udp sends UDP directly.
 # [outbound.through_socks5]
 # type = "socks5"
 # addr = "127.0.0.1:1080"
-# username = "username"
-# password = "password"
+# username = "proxy_user"
+# password = "proxy_password"
 # allow_udp = false
 
-# ACL examples. Remove `acl = []` above before uncommenting these array tables.
-# Addresses may be IPs, CIDRs, domains, wildcards, localhost, or private.
-# Ports may include protocol and ranges, such as "udp/53,tcp/80-443".
+# Legacy ACL examples. Prefer the top-level rules array for new configurations.
+# Legacy hijack targets are ignored in 2.5.0.
 # [[acl]]
 # addr = "private"
-# outbound = "drop"
+# outbound = "reject"
 #
 # [[acl]]
 # addr = "example.com"
 # ports = "tcp/443,udp/443"
-# outbound = "prefer_v6"
-# hijack = "203.0.113.10"
+# outbound = "default"
+
+[sniffer]
+# Optional TLS server-name inspection for proxied TCP traffic.
+enabled = false
+ports = [443] # Can include ranges, e.g. [443, "8443-8445"].
+timeout = "300ms"
+override_destination = false
+parse_pure_ip = true
+rewrite_domain = false
+force_dns_mapping = false
+force_domain = [] # e.g. ["rule-set:inspect"]
+skip_domain = [] # e.g. ["example.net"]
+ech_public_names = [] # Ignore these outer names when the ClientHello offers ECH.
+skip_src_address = [] # e.g. ["192.0.2.0/24"]
+skip_dst_address = [] # e.g. ["2001:db8::/32"]
+inbounds = [] # Empty means all inbounds, e.g. ["tuic"] to limit scope.
+# Optional Wind snapshot for geosite: and geoip: selectors. The server can
+# also reuse the database configured in [geodata].
+# geodata = "@PREFIX@/var/lib/tuic/geodata.cache"
+
+# [sniffer.dns_mapping]
+# "192.0.2.10" = "example.com"
+
+# [sniffer.rule_sets]
+# inspect = ["example.com", "example.org"]
