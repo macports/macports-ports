@@ -158,7 +158,7 @@
 #
 # An entry is needed for any series that has a port, and for any series that
 # is the newest runnable on some version of macOS. 1.17 is not established by
-# the imports above; it and 1.27 are noted below.
+# the imports above; it, 1.27 and 1.28 are noted below.
 set go_toolchain.min_darwin(1.17)   11  ;# 10.7  Lion          (see below)
 set go_toolchain.min_darwin(1.18)   17  ;# 10.13 High Sierra
 set go_toolchain.min_darwin(1.19)   17  ;# 10.13 High Sierra
@@ -170,6 +170,7 @@ set go_toolchain.min_darwin(1.24)   17  ;# 10.13 High Sierra
 set go_toolchain.min_darwin(1.25)   21  ;# 12    Monterey
 set go_toolchain.min_darwin(1.26)   21  ;# 12    Monterey
 set go_toolchain.min_darwin(1.27)   21  ;# 12    Monterey     (see below)
+set go_toolchain.min_darwin(1.28)   21  ;# 12    Monterey     (see below)
 
 # The oldest darwin major version from which a series may be chosen as the
 # default Go. Absent means min_darwin, the usual case: a release that runs
@@ -200,10 +201,15 @@ set go_toolchain.min_darwin(1.27)   21  ;# 12    Monterey     (see below)
 # provides. Reread at 1.27.0: the directives and the shipped binaries' undefined
 # symbols are unchanged from the prerelease, and from 1.26.
 #
-# This entry sets the platforms of go-1.27 and go-devel, setup deriving them
-# from it, and decides what `go` provides: 1.27 is the newest packaged series,
-# so `go` wraps it on darwin 21 and later. It is never returned as a ceiling,
-# being the newest series here.
+# This entry sets the platforms of go-1.27, setup deriving them from it, and
+# decides what `go` provides: 1.27 is the newest packaged series, so `go` wraps
+# it on darwin 21 and later.
+#
+# 1.28 is below upstream's floor of 13 Ventura too. At 1.28rc1 its shipped
+# darwin/amd64 and darwin/arm64 binaries add three imports to 1.27's:
+# mach_task_self_, mkfifo and task_info, which macOS has long provided. This
+# entry sets the platforms of go-devel. It is never returned as a ceiling,
+# being the newest series here, and `go` still wraps 1.27, the newest packaged.
 
 # The series MacPorts packages as go-1.NN ports.
 #
