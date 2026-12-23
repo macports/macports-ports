@@ -255,3 +255,7 @@ proc python_variants_set {option action args} {
         default_variants-append " +python[lindex ${pyvers} 0]"
     }
 }
+
+# --- Framework
+options python.prefix
+default python.prefix {${frameworks_dir}/Python.framework/Versions/${python.branch}}
