@@ -25,7 +25,7 @@ options     rust_build.current_stage0_versions \
             rust_build.frozen_release \
             rust_build.frozen_stage0_versions \
             rust_build.stage0_versions
-default     rust_build.current_stage0_versions  {1.99.1 1.98.1}
+default     rust_build.current_stage0_versions  {1.100.1 1.99.1}
 default     rust_build.frozen_release           {1.78.0}
 default     rust_build.frozen_stage0_versions   {1.77.0 1.76.0}
 default     rust_build.stage0_versions          {[rust_build.default_stage0_versions [option rust_build.version]]}
@@ -164,6 +164,32 @@ proc rust_build::callback {} {
     }
     master_sites-append         file://[option prefix]/libexec/rust-bootstrap:transition_vendor
 
+    # 1.100.1
+    checksums-append            rust-std-1.100.1-aarch64-apple-darwin${extract.suffix} \
+                                rmd160  8aef83a5273ad2daf91ae7cd37c7fae4c2e3d3bb \
+                                sha256  ef8d90d82e0b10592f1408c5626be69db3b2f84d08cd2ad972d86393eb63df99 \
+                                size    48374772 \
+                                rust-std-1.100.1-x86_64-apple-darwin${extract.suffix} \
+                                rmd160  a79a915571b842c76c2bec6cc261be9d19e33f75 \
+                                sha256  fc1eb9cee40d8bd0a1752330f23ac6e57c250e9cedc6345b52eba0da3a655eac \
+                                size    48733533 \
+                                rustc-1.100.1-aarch64-apple-darwin${extract.suffix} \
+                                rmd160  73e3514001c2d6086d1dff705bdacc342e1a780b \
+                                sha256  587b18cf659f0e559485c4cf37eae773bba70b416b6cb9d5a5ce54dcd128fd20 \
+                                size    87069816 \
+                                rustc-1.100.1-x86_64-apple-darwin${extract.suffix} \
+                                rmd160  c24881355b935a6997c6d9ad1a83a4e701ade1ac \
+                                sha256  22deb5e9172f6760d08f13ecb38e845dd37a4aaaccb4818c22b5a2ea795609d0 \
+                                size    106546169 \
+                                cargo-1.100.1-aarch64-apple-darwin${extract.suffix} \
+                                rmd160  5791c317ee27a4d195bc0064fec936f0c31c02a3 \
+                                sha256  38746e6966b59952ef65d26ecf0a43739674c0f66e9864b0c326259c9ddbb4b7 \
+                                size    13016365 \
+                                cargo-1.100.1-x86_64-apple-darwin${extract.suffix} \
+                                rmd160  6bab4fffc5964868be63c676de4ee7de6da44057 \
+                                sha256  5ac3d039762ac3cddde7a672f5627af8b2208f14a8076c70cc71e0c41dc01f46 \
+                                size    13370154
+
     # 1.99.1
     checksums-append            rust-std-1.99.1-aarch64-apple-darwin${extract.suffix} \
                                 rmd160  38599880e8e8aecefb9c7028682dc321caaf5167 \
@@ -189,32 +215,6 @@ proc rust_build::callback {} {
                                 rmd160  7955f0636e2ccceaf2c3bc86d928a0bfe1a3576e \
                                 sha256  ed05dab7a703d1b4c6fa5cec8e99272cb1c3902a323986c80e0bc57915c85ddd \
                                 size    13439668
-
-    # 1.98.1
-    checksums-append            rust-std-1.98.1-aarch64-apple-darwin${extract.suffix} \
-                                rmd160  f5b062946b363eda0099d0a574571f26816e98f1 \
-                                sha256  840484e8f9c2a8ed024b706262a1257bb07d9617670a1fc90020536282950690 \
-                                size    46982505 \
-                                rust-std-1.98.1-x86_64-apple-darwin${extract.suffix} \
-                                rmd160  b342ffba6fefb06d7689e910cda1210d0bb45622 \
-                                sha256  af7ffb3b408aa2f6a6940fc83ea6dc9c3e919d18f1b04f1a581b7896441e8b78 \
-                                size    47592902 \
-                                rustc-1.98.1-aarch64-apple-darwin${extract.suffix} \
-                                rmd160  ce7834b9d5b7371d0bcfd1e37862299a1f5dcc73 \
-                                sha256  a23663300d59b6c46d0b6d8fe95931fecebebd6b0462cf19e72ee60e049e181a \
-                                size    83221004 \
-                                rustc-1.98.1-x86_64-apple-darwin${extract.suffix} \
-                                rmd160  12df5212fb188ebae608d64c712fa245e4ce6389 \
-                                sha256  0d79ceeee99ff619b76330f7115b730dfdcc34cf5fbea80d3d099630bfb78c68 \
-                                size    102794213 \
-                                cargo-1.98.1-aarch64-apple-darwin${extract.suffix} \
-                                rmd160  9d4d102ea8a0ce9ac73a680b5c0a97c387371952 \
-                                sha256  ea0fb08d419cd2049fc6397a3ddb820d90b52ea1b5aea378c321138f36d9894c \
-                                size    12992315 \
-                                cargo-1.98.1-x86_64-apple-darwin${extract.suffix} \
-                                rmd160  76c48a7ccc506cfc612e0cf585795c7656594ebe \
-                                sha256  29adc1c530fcd4abae1b5b71414032a5712091e61a3a29adcb8a5faf9379c64b \
-                                size    13342428
 
     # 1.77.0
     checksums-append            rust-std-1.77.0-aarch64-apple-darwin${extract.suffix} \
