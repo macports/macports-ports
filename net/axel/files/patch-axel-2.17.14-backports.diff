@@ -1,0 +1,4344 @@
+Axel 2.17.14 MacPorts backport
+
+Release: https://github.com/axel-download-accelerator/axel/releases/tag/v2.17.14
+Base archive SHA-256: 938ee7c8c478bf6fcc82359bbf9576f298033e8b13908e53e3ea9c45c1443693
+
+Bring in the relevant runtime fixes through upstream dc10ba0, including
+SIGPIPE recovery (b80a54c), setup-thread cleanup (ca1f294), resume state
+validation (639aa44), redirect credential scoping (043bc3e, 11dd4a0),
+portable variadic arguments and transfer timestamps (661fc3c, 4679ed7),
+bounded HTTP headers (cc7e82f), and RFC 8187 filenames (73f2c9e..dc10ba0).
+
+Upstream PRs included:
+  https://github.com/axel-download-accelerator/axel/pull/502  HTTP/1.1 chunked downloads
+  https://github.com/axel-download-accelerator/axel/pull/480  macOS resume mutexes
+  https://github.com/axel-download-accelerator/axel/pull/483  URL-derived output basenames
+  https://github.com/axel-download-accelerator/axel/pull/492  bounded HTTP Basic encoding
+
+Retain the release's credential sources and ship matching pre-generated
+Makefile.in and manpage changes. Apply from the source root with patch -p0.
+
+--- Makefile.am.orig
++++ Makefile.am
+@@ -9,7 +9,8 @@
+ EXTRA_DIST = \
+ 	scripts/pocheck.awk \
+ 	README.md \
+-	CONTRIBUTING.md
++	CONTRIBUTING.md \
++	test/http-download.py
+ 
+ include doc/Makefile.am
+ 
+@@ -42,3 +43,7 @@
+ 
+ 
+ include src/Makefile.am
++
++.PHONY: check-http
++check-http: axel
++	python3 $(srcdir)/test/http-download.py ./axel
+--- src/Makefile.am.orig
++++ src/Makefile.am
+@@ -19,9 +19,13 @@
+ 	src/hash.h \
+ 	src/http.c \
+ 	src/http.h \
++	src/http_params.c \
++	src/http_params.h \
+ 	src/random.c \
+ 	src/search.c \
+ 	src/search.h \
++	src/stfile.c \
++	src/stfile.h \
+ 	src/ssl.h \
+ 	src/tcp.c \
+ 	src/tcp.h \
+--- src/abuf.c.orig
++++ src/abuf.c
+@@ -94,14 +94,14 @@
+ int
+ abuf_strcat(abuf_t *abuf, const char *src)
+ {
+-	size_t nread = strlcat(abuf->p, src, abuf->len);
+-	if (nread > abuf->len) {
+-		size_t done = abuf->len - 1;
+-		int ret = abuf_setup(abuf, nread);
++	size_t used = strlen(abuf->p);
++	size_t len = strlen(src) + 1;
++	if (len > abuf->len - used) {
++		int ret = abuf_setup(abuf, used + len);
+ 		if (ret < 0)
+ 			return ret;
+-		memcpy(abuf->p + done, src + done, nread - done);
+ 	}
++	memcpy(abuf->p + used, src, len);
+ 
+ 	return 0;
+ }
+--- src/axel.c.orig
++++ src/axel.c
+@@ -52,69 +52,14 @@
+ #include "axel.h"
+ #include "assert.h"
+ #include "sleep.h"
++#include "stfile.h"
+ 
+ /* Axel */
+-static void save_state(axel_t *axel);
+ static void *setup_thread(void *);
+ 
+-#ifdef __GNUC__
+-__attribute__((format(printf, 2, 3)))
+-#endif /* __GNUC__ */
+-static void axel_message(axel_t *axel, const char *format, ...);
+-static void axel_divide(axel_t *axel);
+-
+ static char *buffer = NULL;
+ 
+ #define MIN_CHUNK_WORTH (100 * 1024) /* 100 KB */
+-
+-
+-static
+-char *
+-stfile_makename(const char *bname)
+-{
+-	const char suffix[] = ".st";
+-	const size_t bname_len = strlen(bname);
+-	char *buf = malloc(bname_len + sizeof(suffix));
+-	if (!buf) {
+-		perror("stfile_open");
+-		abort();
+-	}
+-	memcpy(buf, bname, bname_len);
+-	memcpy(buf + bname_len, suffix, sizeof(suffix));
+-	return buf;
+-}
+-
+-
+-static
+-int
+-stfile_unlink(const char *bname)
+-{
+-	char *stname = stfile_makename(bname);
+-	int ret = unlink(stname);
+-	free(stname);
+-	return ret;
+-}
+-
+-static
+-int
+-stfile_access(const char *bname, int mode)
+-{
+-	char *stname = stfile_makename(bname);
+-	int ret = access(stname, mode);
+-	free(stname);
+-	return ret;
+-}
+-
+-
+-static
+-int
+-stfile_open(const char *bname, int flags, mode_t mode)
+-{
+-	char *stname = stfile_makename(bname);
+-	int fd = open(stname, flags, mode);
+-	free(stname);
+-	return fd;
+-}
+ 
+ 
+ /* Create a new axel_t structure */
+@@ -184,8 +129,8 @@
+ 	axel->conn[0].local_if = axel->conf->interfaces->text;
+ 	axel->conf->interfaces = axel->conf->interfaces->next;
+ 
+-	strlcpy(axel->filename, axel->conn[0].file, sizeof(axel->filename));
+-	http_decode(axel->filename);
++	conn_output_filename(&axel->conn[0], axel->filename,
++			     sizeof(axel->filename));
+ 
+ 	if ((s = strchr(axel->filename, '?')) != NULL &&
+ 	    axel->conf->strip_cgi_parameters)
+@@ -235,7 +180,7 @@
+ 			char hsize[32];
+ 			axel_size_human(hsize, sizeof(hsize), axel->size);
+ 			axel_message(axel, _("File size: %s (%jd bytes)"),
+-				     hsize, axel->size);
++				     hsize, (intmax_t)axel->size);
+ 		} else {
+ 			axel_message(axel, _("File size: unavailable"));
+ 		}
+@@ -243,8 +188,8 @@
+ 
+ 	/* Wildcards in URL --> Get complete filename */
+ 	if (axel->filename[strcspn(axel->filename, "*?")])
+-		strlcpy(axel->filename, axel->conn[0].file,
+-			sizeof(axel->filename));
++		conn_output_filename(&axel->conn[0], axel->filename,
++				     sizeof(axel->filename));
+ 
+ 	if (*axel->conn[0].output_filename != 0) {
+ 		strlcpy(axel->filename, axel->conn[0].output_filename,
+@@ -258,13 +203,38 @@
+ 	return NULL;
+ }
+ 
++/* Grow or shrink the array of connections, zeroing whatever is added.
++ *
++ * Only the entries past the end are cleared: the ones already there keep the
++ * lock axel_new() initialised for them.  The added entries get their lock
++ * initialised explicitly: a zeroed pthread_mutex_t is not a valid mutex on
++ * every platform (e.g. macOS), and pthread_mutex_trylock() on one fails with
++ * EINVAL forever, which permanently disables those connections. */
++int
++axel_conn_resize(axel_t *axel, uint16_t nconns)
++{
++	uint16_t oldconns = axel->conf->num_connections;
++
++	void *new_conn = realloc(axel->conn, sizeof(conn_t) * nconns);
++	if (!new_conn)
++		return 0;
++
++	axel->conn = new_conn;
++	if (nconns > oldconns) {
++		memset(axel->conn + oldconns, 0,
++		       sizeof(conn_t) * (nconns - oldconns));
++		for (uint16_t i = oldconns; i < nconns; i++)
++			pthread_mutex_init(&axel->conn[i].lock, NULL);
++	}
++
++	axel->conf->num_connections = nconns;
++	return 1;
++}
++
+ /* Open a local file to store the downloaded data */
+ int
+ axel_open(axel_t *axel)
+ {
+-	int i, fd;
+-	ssize_t nread;
+-
+ 	if (axel->conf->verbose > 0)
+ 		axel_message(axel, _("Opening output file %s"), axel->filename);
+ 
+@@ -275,80 +245,18 @@
+ 	if (!axel->conn[0].supported) {
+ 		axel_message(axel, _("Server unsupported, "
+ 				     "starting from scratch with one connection."));
+-		axel->conf->num_connections = 1;
+-		void *new_conn = realloc(axel->conn, sizeof(conn_t));
+-		if (!new_conn)
++		if (!axel_conn_resize(axel, 1))
+ 			return 0;
+ 
+-		axel->conn = new_conn;
+ 		axel_divide(axel);
+-	} else if ((fd = stfile_open(axel->filename, O_RDONLY, 0)) != -1) {
+-		int old_format = 0;
+-		off_t stsize = lseek(fd, 0, SEEK_END);
+-		lseek(fd, 0, SEEK_SET);
+-
+-		nread = read(fd, &axel->conf->num_connections,
+-			     sizeof(axel->conf->num_connections));
+-		if (nread != sizeof(axel->conf->num_connections)) {
+-			printf(_("%s.st: Error, truncated state file\n"),
+-			       axel->filename);
+-			close(fd);
++	} else {
++		int loaded = stfile_load(axel);
++
++		if (loaded < 0)
+ 			return 0;
+-		}
+-
+-		if (axel->conf->num_connections < 1) {
+-			fprintf(stderr,
+-				_("Bogus number of connections stored in state file\n"));
+-			close(fd);
+-			return 0;
+-		}
+-
+-		if (stsize < (off_t)(sizeof(axel->conf->num_connections) +
+-				     sizeof(axel->bytes_done) +
+-				     2 * axel->conf->num_connections *
+-				     sizeof(axel->conn[0].currentbyte))) {
+-			/* FIXME this might be wrong, the file may have been
+-			 * truncated, we need another way to check. */
+-#ifndef NDEBUG
+-			printf(_("State file has old format.\n"));
+-#endif
+-			old_format = 1;
+-		}
+-
+-		void *new_conn = realloc(axel->conn, sizeof(conn_t) *
+-					 axel->conf->num_connections);
+-		if (!new_conn) {
+-			close(fd);
+-			return 0;
+-		}
+-		axel->conn = new_conn;
+-
+-		memset(axel->conn + 1, 0,
+-		       sizeof(conn_t) * (axel->conf->num_connections - 1));
+-
+-		if (old_format)
+-			axel_divide(axel);
+-
+-		nread = read(fd, &axel->bytes_done, sizeof(axel->bytes_done));
+-		assert(nread == sizeof(axel->bytes_done));
+-		for (i = 0; i < axel->conf->num_connections; i++) {
+-			nread = read(fd, &axel->conn[i].currentbyte,
+-				     sizeof(axel->conn[i].currentbyte));
+-			assert(nread == sizeof(axel->conn[i].currentbyte));
+-			if (!old_format) {
+-				nread = read(fd, &axel->conn[i].lastbyte,
+-					     sizeof(axel->conn[i].lastbyte));
+-				assert(nread == sizeof(axel->conn[i].lastbyte));
+-			}
+-		}
+-
+-		axel_message(axel,
+-			     _("State file found: %jd bytes downloaded, %jd to go."),
+-			     axel->bytes_done, axel->size - axel->bytes_done);
+-
+-		close(fd);
+-
+-		if ((axel->outfd = open(axel->filename, O_WRONLY, 0666)) == -1) {
++
++		if (loaded > 0 &&
++		    (axel->outfd = open(axel->filename, O_WRONLY, 0666)) == -1) {
+ 			axel_message(axel, _("Error opening local file"));
+ 			return 0;
+ 		}
+@@ -363,6 +271,15 @@
+ 			axel_message(axel, _("Error opening local file"));
+ 			return 0;
+ 		}
++
++		/* Every byte of this download is about to be written, so
++		   whatever the file already holds past the end of it belongs
++		   to something else and has to go.  Not worth stopping for:
++		   the target may be a device or a fifo, which has no length
++		   to set, and the writes themselves will say so if it is
++		   anything worse than that. */
++		if (axel->size != LLONG_MAX)
++			(void)ftruncate(axel->outfd, axel->size);
+ 
+ 		/* And check whether the filesystem can handle seeks to
+ 		   past-EOF areas.. Speeds things up. :) AFAIK this
+@@ -446,11 +363,11 @@
+ 	   re-scan the URL for every conn */
+ 	url_ptr = axel->url;
+ 	for (i = 0; i < axel->conf->num_connections; i++) {
++		axel->conn[i].conf = axel->conf;
+ 		conn_set(&axel->conn[i], url_ptr->text);
+ 		url_ptr = url_ptr->next;
+ 		axel->conn[i].local_if = axel->conf->interfaces->text;
+ 		axel->conf->interfaces = axel->conf->interfaces->next;
+-		axel->conn[i].conf = axel->conf;
+ 		if (i)
+ 			axel->conn[i].supported = true;
+ 	}
+@@ -487,161 +404,126 @@
+ 	axel->ready = 0;
+ }
+ 
+-/* Main 'loop' */
++/**
++ * Read whatever one connection has ready, and write it to the output file.
++ *
++ * Must be called with the conn_t lock held; the caller releases it.
++ *
++ * Returns -1 when the download has failed and cannot resume.
++ */
++static
++int
++read_connection(axel_t *axel, int i, fd_set *fds)
++{
++	conn_t *conn = &axel->conn[i];
++	if (!conn->enabled)
++		return 0;
++
++	bool whole_http = !conn->supported && conn->tcp == &conn->http->tcp;
++	if (!FD_ISSET(conn->tcp->fd, fds) && !conn_pending(conn)) {
++		double timeout = conn->last_transfer + axel->conf->connection_timeout;
++		if (axel_gettime() <= timeout)
++			return 0;
++		if (whole_http || axel->conf->verbose)
++			axel_message(axel, _("Connection %i timed out"), i);
++		conn_disconnect(conn);
++		if (whole_http) {
++			axel->ready = -1;
++			return -1;
++		}
++		return 0;
++	}
++
++	bool complete;
++	off_t remaining = conn->lastbyte - conn->currentbyte;
++	conn->last_transfer = axel_gettime();
++	ssize_t size = conn_read(conn, buffer, axel->conf->buffer_size, &complete);
++	if (size < 0 || (whole_http &&
++	    (size > remaining || (complete && axel->size != LLONG_MAX && size < remaining)))) {
++		if (whole_http)
++			axel_message(axel, _("Incomplete or invalid HTTP response."));
++		else if (axel->conf->verbose)
++			axel_message(axel, _("Error on connection %i! Connection closed"), i);
++		conn_disconnect(conn);
++		if (whole_http) {
++			axel->ready = -1;
++			return -1;
++		}
++		return 0;
++	}
++
++	if (size > 0) {
++		size = min(remaining, (off_t)size);
++		lseek(axel->outfd, conn->currentbyte, SEEK_SET);
++		if (write(axel->outfd, buffer, size) != size) {
++			axel_message(axel, _("Write error!"));
++			axel->ready = -1;
++			return -1;
++		}
++		conn->currentbyte += size;
++		axel->bytes_done += size;
++	}
++
++	/* A whole chunked response needs its terminator even when a prior probe
++	 * reported a length. For a range, the assigned byte count is sufficient. */
++	if (!complete && (conn->currentbyte < conn->lastbyte ||
++	    (whole_http && conn->http->chunked)))
++		return 0;
++
++	if (axel->conf->verbose) {
++		if (conn->currentbyte < conn->lastbyte && axel->size != LLONG_MAX)
++			axel_message(axel, _("Connection %i unexpectedly closed"), i);
++		else
++			axel_message(axel, _("Connection %i finished"), i);
++	}
++	if (!conn->supported)
++		axel->ready = 1;
++	conn_disconnect(conn);
++	reactivate_connection(axel, i);
++	return 0;
++}
++
++/* Reap a connection's setup thread, if it has one left to reap.
++ *
++ * Joining a thread twice is undefined behaviour, and so is joining one that
++ * was never created.  The handle is zero until pthread_create() fills it in
++ * -- axel->conn is calloc'd, and the entries a state file grows it by are
++ * memset -- so zeroing it on the way out is what tells a thread still to be
++ * reaped from one that is already gone. */
++static
+ void
+-axel_do(axel_t *axel)
+-{
+-	fd_set fds[1];
+-	int hifd, i;
+-	off_t remaining, size;
+-	struct timeval timeval[1];
+-	url_t *url_ptr;
+-	struct timespec delay = {.tv_sec = 0, .tv_nsec = 100000000};
+-	unsigned long long int max_speed_ratio;
+-
+-	/* Create statefile if necessary */
+-	if (axel_gettime() > axel->next_state) {
+-		save_state(axel);
+-		axel->next_state = axel_gettime() + axel->conf->save_state_interval;
+-	}
+-
+-	/* Wait for data on (one of) the connections */
+-	FD_ZERO(fds);
+-	hifd = 0;
+-	for (i = 0; i < axel->conf->num_connections; i++) {
+-		/* skip connection if setup thread hasn't released the lock yet */
+-		if (!pthread_mutex_trylock(&axel->conn[i].lock)) {
+-			if (axel->conn[i].enabled) {
+-				FD_SET(axel->conn[i].tcp->fd, fds);
+-				hifd = max(hifd, axel->conn[i].tcp->fd);
+-			}
+-			pthread_mutex_unlock(&axel->conn[i].lock);
+-		}
+-	}
+-	if (hifd == 0) {
+-		/* No connections yet. Wait... */
+-		if (axel_sleep(delay) < 0) {
+-			axel_message(axel,
+-				     _("Error while waiting for connection: %s"),
+-				     strerror(errno));
+-			axel->ready = -1;
+-			return;
+-		}
+-		goto conn_check;
+-	}
+-
+-	timeval->tv_sec = 0;
+-	timeval->tv_usec = 100000;
+-	if (select(hifd + 1, fds, NULL, NULL, timeval) == -1) {
+-		/* A select() error probably means it was interrupted
+-		 * by a signal, or that something else's very wrong... */
+-		axel->ready = -1;
++join_setup_thread(conn_t *conn)
++{
++	if (*conn->setup_thread == 0)
+ 		return;
+-	}
+-
+-	/* Handle connections which need attention */
+-	for (i = 0; i < axel->conf->num_connections; i++) {
++
++	pthread_join(*conn->setup_thread, NULL);
++	*conn->setup_thread = 0;
++}
++
++/* Look for aborted connections and attempt to restart them. */
++static
++void
++restart_connections(axel_t *axel)
++{
++	url_t *url_ptr = axel->url;
++
++	for (int i = 0; i < axel->conf->num_connections; i++) {
+ 		/* skip connection if setup thread hasn't released the lock yet */
+ 		if (pthread_mutex_trylock(&axel->conn[i].lock))
+ 			continue;
+ 
+-		if (!axel->conn[i].enabled)
+-			goto next_conn;
+-
+-		if (!FD_ISSET(axel->conn[i].tcp->fd, fds)) {
+-			time_t timeout = axel->conn[i].last_transfer +
+-			    axel->conf->connection_timeout;
+-			if (axel_gettime() > timeout) {
+-				if (axel->conf->verbose)
+-					axel_message(axel,
+-						     _("Connection %i timed out"),
+-						     i);
+-				conn_disconnect(&axel->conn[i]);
+-			}
+-			goto next_conn;
+-		}
+-
+-		axel->conn[i].last_transfer = axel_gettime();
+-		size =
+-		    tcp_read(axel->conn[i].tcp, buffer,
+-			     axel->conf->buffer_size);
+-		if (size == -1) {
+-			if (axel->conf->verbose) {
+-				axel_message(axel, _("Error on connection %i! "
+-						     "Connection closed"), i);
+-			}
+-			conn_disconnect(&axel->conn[i]);
+-			goto next_conn;
+-		}
+-
+-		if (size == 0) {
+-			if (axel->conf->verbose) {
+-				/* Only abnormal behaviour if: */
+-				if (axel->conn[i].currentbyte <
+-				    axel->conn[i].lastbyte &&
+-				    axel->size != LLONG_MAX) {
+-					axel_message(axel,
+-						     _("Connection %i unexpectedly closed"),
+-						     i);
+-				} else {
+-					axel_message(axel,
+-						     _("Connection %i finished"),
+-						     i);
+-				}
+-			}
+-			if (!axel->conn[0].supported) {
+-				axel->ready = 1;
+-			}
+-			conn_disconnect(&axel->conn[i]);
+-			reactivate_connection(axel, i);
+-			goto next_conn;
+-		}
+-
+-		/* remaining == Bytes to go */
+-		remaining = axel->conn[i].lastbyte - axel->conn[i].currentbyte;
+-		if (remaining < size) {
+-			if (axel->conf->verbose) {
+-				axel_message(axel, _("Connection %i finished"),
+-					     i);
+-			}
+-			conn_disconnect(&axel->conn[i]);
+-			size = remaining;
+-			/* Don't terminate, still stuff to write! */
+-		}
+-		/* This should always succeed.. */
+-		lseek(axel->outfd, axel->conn[i].currentbyte, SEEK_SET);
+-		if (write(axel->outfd, buffer, size) != size) {
+-			axel_message(axel, _("Write error!"));
++		if (axel->conn[i].fatal) {
+ 			axel->ready = -1;
+ 			pthread_mutex_unlock(&axel->conn[i].lock);
+ 			return;
+ 		}
+-		axel->conn[i].currentbyte += size;
+-		axel->bytes_done += size;
+-		if (remaining == size)
+-			reactivate_connection(axel, i);
+-
+- next_conn:
+-		pthread_mutex_unlock(&axel->conn[i].lock);
+-	}
+-
+-	if (axel->ready)
+-		return;
+-
+- conn_check:
+-	/* Look for aborted connections and attempt to restart them. */
+-	url_ptr = axel->url;
+-	for (i = 0; i < axel->conf->num_connections; i++) {
+-		/* skip connection if setup thread hasn't released the lock yet */
+-		if (pthread_mutex_trylock(&axel->conn[i].lock))
+-			continue;
+ 
+ 		if (!axel->conn[i].enabled &&
+ 		    axel->conn[i].currentbyte < axel->conn[i].lastbyte) {
+ 			if (!axel->conn[i].state) {
+ 				// Wait for termination of this thread
+-				pthread_join(*(axel->conn[i].setup_thread),
+-					     NULL);
++				join_setup_thread(&axel->conn[i]);
+ 
+ 				conn_set(&axel->conn[i], url_ptr->text);
+ 				url_ptr = url_ptr->next;
+@@ -669,59 +551,155 @@
+ 						 axel->conf->reconnect_delay)) {
+ 					pthread_cancel(*axel->conn[i].setup_thread);
+ 					axel->conn[i].state = false;
+-					pthread_join(*axel->conn[i].
+-						     setup_thread, NULL);
++					join_setup_thread(&axel->conn[i]);
+ 				}
+ 			}
+ 		}
+ 		pthread_mutex_unlock(&axel->conn[i].lock);
+ 	}
+-
+-	/* Calculate current average speed and finish_time */
++}
++
++/* Calculate current average speed and finish_time */
++static
++void
++update_speed(axel_t *axel)
++{
+ 	axel->bytes_per_second =
+ 	    (off_t)((double)(axel->bytes_done - axel->start_byte) /
+ 		  (axel_gettime() - axel->start_time));
+-	if (axel->bytes_per_second != 0)
+-		axel->finish_time =
+-		    (int)(axel->start_time +
+-			  (double)(axel->size - axel->start_byte) /
+-			  axel->bytes_per_second);
+-	else
++	if (axel->bytes_per_second != 0 && axel->size != LLONG_MAX) {
++		double finish = axel->start_time +
++			(double)(axel->size - axel->start_byte) / axel->bytes_per_second;
++		axel->finish_time = (int)min(finish, (double)INT_MAX);
++	} else {
+ 		axel->finish_time = INT_MAX;
+-
+-	/* Check speed. If too high, delay for some time to slow things
+-	   down a bit. I think a 5% deviation should be acceptable. */
+-	if (axel->conf->max_speed > 0) {
+-		max_speed_ratio = 1000 * axel->bytes_per_second /
+-		    axel->conf->max_speed;
+-		if (max_speed_ratio > 1050) {
+-			axel->delay_time.tv_nsec += 10000000;
+-			if (axel->delay_time.tv_nsec >= 1000000000) {
+-				axel->delay_time.tv_sec++;
+-				axel->delay_time.tv_nsec -= 1000000000;
++	}
++}
++
++/**
++ * Check speed. If too high, delay for some time to slow things down a bit.
++ * I think a 5% deviation should be acceptable.
++ *
++ * Returns -1 if the wait failed, having marked the download as broken.
++ */
++static
++int
++enforce_throttling(axel_t *axel)
++{
++	unsigned long long int max_speed_ratio;
++
++	if (axel->conf->max_speed == 0)
++		return 0;
++
++	max_speed_ratio = 1000 * axel->bytes_per_second /
++	    axel->conf->max_speed;
++	if (max_speed_ratio > 1050) {
++		axel->delay_time.tv_nsec += 10000000;
++		if (axel->delay_time.tv_nsec >= 1000000000) {
++			axel->delay_time.tv_sec++;
++			axel->delay_time.tv_nsec -= 1000000000;
++		}
++	} else if (max_speed_ratio < 950) {
++		if (axel->delay_time.tv_nsec >= 10000000) {
++			axel->delay_time.tv_nsec -= 10000000;
++		} else if (axel->delay_time.tv_sec > 0) {
++			axel->delay_time.tv_sec--;
++			axel->delay_time.tv_nsec += 999000000;
++		} else {
++			axel->delay_time.tv_sec = 0;
++			axel->delay_time.tv_nsec = 0;
++		}
++	}
++	if (axel_sleep(axel->delay_time) < 0) {
++		axel_message(axel,
++			     _("Error while enforcing throttling: %s"),
++			     strerror(errno));
++		axel->ready = -1;
++		return -1;
++	}
++
++	return 0;
++}
++
++/* Main 'loop' */
++void
++axel_do(axel_t *axel)
++{
++	fd_set fds[1];
++	int hifd, i;
++	bool pending = false;
++	struct timeval timeval[1];
++	struct timespec delay = {.tv_sec = 0, .tv_nsec = 100000000};
++
++	/* Create statefile if necessary */
++	if (axel_gettime() > axel->next_state) {
++		stfile_save(axel);
++		axel->next_state = axel_gettime() + axel->conf->save_state_interval;
++	}
++
++	/* Wait for data on (one of) the connections */
++	FD_ZERO(fds);
++	hifd = 0;
++	for (i = 0; i < axel->conf->num_connections; i++) {
++		/* skip connection if setup thread hasn't released the lock yet */
++		if (!pthread_mutex_trylock(&axel->conn[i].lock)) {
++			if (axel->conn[i].enabled) {
++				FD_SET(axel->conn[i].tcp->fd, fds);
++				hifd = max(hifd, axel->conn[i].tcp->fd);
++				pending |= conn_pending(&axel->conn[i]);
+ 			}
+-		} else if (max_speed_ratio < 950) {
+-			if (axel->delay_time.tv_nsec >= 10000000) {
+-				axel->delay_time.tv_nsec -= 10000000;
+-			} else if (axel->delay_time.tv_sec > 0) {
+-				axel->delay_time.tv_sec--;
+-				axel->delay_time.tv_nsec += 999000000;
+-			} else {
+-				axel->delay_time.tv_sec = 0;
+-				axel->delay_time.tv_nsec = 0;
+-			}
+-		}
+-		if (axel_sleep(axel->delay_time) < 0) {
++			pthread_mutex_unlock(&axel->conn[i].lock);
++		}
++	}
++
++	if (hifd == 0) {
++		/* No connections yet. Wait... */
++		if (axel_sleep(delay) < 0) {
+ 			axel_message(axel,
+-				     _("Error while enforcing throttling: %s"),
++				     _("Error while waiting for connection: %s"),
+ 				     strerror(errno));
+ 			axel->ready = -1;
+ 			return;
+ 		}
+-	}
++	} else {
++		timeval->tv_sec = 0;
++		timeval->tv_usec = pending ? 0 : 100000;
++		if (select(hifd + 1, fds, NULL, NULL, timeval) == -1) {
++			/* A select() error probably means it was interrupted
++			 * by a signal, or that something else's very wrong... */
++			axel->ready = -1;
++			return;
++		}
++
++		/* Handle connections which need attention */
++		for (i = 0; i < axel->conf->num_connections; i++) {
++			int err;
++
++			/* skip connection if setup thread hasn't released
++			 * the lock yet */
++			if (pthread_mutex_trylock(&axel->conn[i].lock))
++				continue;
++
++			err = read_connection(axel, i, fds);
++			pthread_mutex_unlock(&axel->conn[i].lock);
++			if (err)
++				return;
++		}
++
++		if (axel->ready)
++			return;
++	}
++
++	restart_connections(axel);
++	if (axel->ready)
++		return;
++	update_speed(axel);
++
++	if (enforce_throttling(axel) < 0)
++		return;
+ 
+ 	/* Ready? */
+-	if (axel->bytes_done == axel->size)
++	if (axel->conn[0].supported && axel->bytes_done == axel->size)
+ 		axel->ready = 1;
+ }
+ 
+@@ -740,7 +718,7 @@
+ 		/* don't try to kill non existing thread */
+ 		if (*axel->conn[i].setup_thread != 0) {
+ 			pthread_cancel(*axel->conn[i].setup_thread);
+-			pthread_join(*axel->conn[i].setup_thread, NULL);
++			join_setup_thread(&axel->conn[i]);
+ 		}
+ 		conn_disconnect(&axel->conn[i]);
+ 	}
+@@ -753,7 +731,7 @@
+ 	}
+ 	/* Else: Create it.. */
+ 	else if (axel->bytes_done > 0) {
+-		save_state(axel);
++		stfile_save(axel);
+ 	}
+ 
+ 	print_messages(axel);
+@@ -777,47 +755,6 @@
+ 
+ 	gettimeofday(time, NULL);
+ 	return (double)time->tv_sec + (double)time->tv_usec / 1000000;
+-}
+-
+-/**
+- * Save the state of the current download.
+- */
+-static
+-void
+-save_state(axel_t *axel)
+-{
+-	/* No use for such a file if the server doesn't support
+-	   resuming anyway.. */
+-	if (!axel->conn[0].supported)
+-		return;
+-
+-	int fd;
+-	fd = stfile_open(axel->filename, O_CREAT | O_TRUNC | O_WRONLY, 0666);
+-	if (fd == -1) {
+-		return;		/* Not 100% fatal.. */
+-	}
+-
+-	ssize_t nwrite;
+-	(void)nwrite; /* workaround unused variable warning */
+-	nwrite =
+-	    write(fd, &axel->conf->num_connections,
+-		  sizeof(axel->conf->num_connections));
+-	assert(nwrite == sizeof(axel->conf->num_connections));
+-
+-	nwrite = write(fd, &axel->bytes_done, sizeof(axel->bytes_done));
+-	assert(nwrite == sizeof(axel->bytes_done));
+-
+-	for (int i = 0; i < axel->conf->num_connections; i++) {
+-		nwrite =
+-		    write(fd, &axel->conn[i].currentbyte,
+-			  sizeof(axel->conn[i].currentbyte));
+-		assert(nwrite == sizeof(axel->conn[i].currentbyte));
+-		nwrite =
+-		    write(fd, &axel->conn[i].lastbyte,
+-			  sizeof(axel->conn[i].lastbyte));
+-		assert(nwrite == sizeof(axel->conn[i].lastbyte));
+-	}
+-	close(fd);
+ }
+ 
+ /* Thread used to set up a connection */
+@@ -835,7 +772,9 @@
+ 	pthread_mutex_lock(&conn->lock);
+ 	if (conn_setup(conn)) {
+ 		conn->last_transfer = axel_gettime();
+-		if (conn_exec(conn)) {
++		int result = conn_exec(conn);
++		conn->fatal = result < 0;
++		if (result > 0) {
+ 			conn->last_transfer = axel_gettime();
+ 			conn->enabled = true;
+ 			goto out;
+@@ -851,7 +790,7 @@
+ }
+ 
+ /* Add a message to the axel->message structure */
+-static void
++void
+ axel_message(axel_t *axel, const char *format, ...)
+ {
+ 	message_t *m;
+@@ -886,7 +825,7 @@
+ }
+ 
+ /* Divide the file and set the locations for each connection */
+-static void
++void
+ axel_divide(axel_t *axel)
+ {
+ 	/* Optimize the number of connections in case the file is small */
+@@ -918,8 +857,8 @@
+ #ifndef NDEBUG
+ 	for (int i = 0; i < axel->conf->num_connections; i++) {
+ 		printf(_("Downloading %jd-%jd using conn. %i\n"),
+-		       axel->conn[i].currentbyte,
+-		       axel->conn[i].lastbyte, i);
++		       (intmax_t)axel->conn[i].currentbyte,
++		       (intmax_t)axel->conn[i].lastbyte, i);
+ 	}
+ #endif
+ }
+--- src/axel.h.orig
++++ src/axel.h
+@@ -60,6 +60,7 @@
+ #include <string.h>
+ #include <stdarg.h>
+ #include <stdbool.h>
++#include <stdint.h>
+ #include <sys/stat.h>
+ #include <sys/time.h>
+ #include <netinet/in_systm.h>
+@@ -101,7 +102,7 @@
+ } message_t;
+ 
+ typedef message_t url_t;
+-typedef message_t if_t;
++typedef message_t axel_if_t;
+ 
+ #include "abuf.h"
+ #include "conf.h"
+@@ -147,6 +148,15 @@
+ void axel_close(axel_t *axel);
+ void print_messages(axel_t *axel);
+ 
++/* Queue a line for the progress display to print between updates */
++void axel_message(axel_t *axel, const char *format, ...) PRINTF_FUNC(2);
++
++/* Hand each connection a share of the file to fetch */
++void axel_divide(axel_t *axel);
++
++/* Change how many connections there are, keeping conf and the array in step */
++int axel_conn_resize(axel_t *axel, uint16_t nconns);
++
+ double axel_gettime(void);
+ ssize_t axel_rand64(uint64_t *);
+ int axel_rnd_init(void);
+--- src/conf.c.orig
++++ src/conf.c
+@@ -172,6 +172,7 @@
+ 			KEY(verbose)
+ 			KEY(insecure)
+ 			KEY(no_clobber)
++			KEY(location_trusted)
+ 			KEY(search_timeout)
+ 			KEY(search_threads)
+ 			KEY(search_amount)
+@@ -238,6 +239,58 @@
+ 
+ 	fclose(fp);
+ 	return ret;
++}
++
++/* The headers a user gives with -H are meant for the host they named.  A
++ * cookie or an authorization line is a credential, and a redirect can point
++ * anywhere, so those stop travelling once the download leaves that host --
++ * otherwise a shortened or hijacked link walks off with the session. */
++bool
++conf_header_is_private(const char *header)
++{
++	static const char *const names[] = {
++		"cookie",
++		"authorization",
++		"proxy-authorization",
++	};
++
++	for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++) {
++		size_t len = strlen(names[i]);
++
++		/* The name, then whatever space was typed, then the colon */
++		if (strncasecmp(header, names[i], len) == 0 &&
++		    header[len + strspn(header + len, " \t")] == ':')
++			return true;
++	}
++
++	return false;
++}
++
++/* May those headers follow a redirect from one place to another?
++ *
++ * They were given for the host the user named, so a redirect to any other
++ * one leaves them behind.  The port is not part of the question -- a cookie
++ * is not scoped to one -- but leaving TLS is, since that would put the
++ * credential on the wire in the clear.  A step up to TLS is the same host,
++ * better protected, and keeps them. */
++bool
++conf_credentials_may_follow(int from_proto, const char *from_host,
++			    int to_proto, const char *to_host)
++{
++	if (strcasecmp(from_host, to_host) != 0)
++		return false;
++
++	return !PROTO_IS_SECURE(from_proto) || PROTO_IS_SECURE(to_proto);
++}
++
++bool
++conf_has_private_headers(const conf_t *conf)
++{
++	for (int i = 0; i < conf->add_header_count; i++)
++		if (conf_header_is_private(conf->add_header[i]))
++			return true;
++
++	return false;
+ }
+ 
+ int
+@@ -276,7 +329,7 @@
+ 		      "User-Agent", DEFAULT_USER_AGENT);
+ 	conf->add_header_count = HDR_count_init;
+ 
+-	conf->interfaces = calloc(1, sizeof(if_t));
++	conf->interfaces = calloc(1, sizeof(*conf->interfaces));
+ 	if (!conf->interfaces)
+ 		return 0;
+ 
+@@ -329,11 +382,11 @@
+ parse_interfaces(conf_t *conf, char *s)
+ {
+ 	char *s2;
+-	if_t *iface;
++	axel_if_t *iface;
+ 
+ 	iface = conf->interfaces->next;
+ 	while (iface != conf->interfaces) {
+-		if_t *i;
++		axel_if_t *i;
+ 
+ 		i = iface->next;
+ 		free(iface);
+@@ -342,7 +395,7 @@
+ 	free(conf->interfaces);
+ 
+ 	if (!*s) {
+-		conf->interfaces = calloc(1, sizeof(if_t));
++		conf->interfaces = calloc(1, sizeof(*conf->interfaces));
+ 		if (!conf->interfaces)
+ 			return 0;
+ 
+@@ -350,7 +403,7 @@
+ 		return 1;
+ 	}
+ 
+-	conf->interfaces = iface = malloc(sizeof(if_t));
++	conf->interfaces = iface = malloc(sizeof(*iface));
+ 	if (!conf->interfaces)
+ 		return 0;
+ 
+@@ -365,7 +418,7 @@
+ 			strlcpy(iface->text, s, sizeof(iface->text));
+ 		s = s2 + 1;
+ 		if (*s) {
+-			iface->next = malloc(sizeof(if_t));
++			iface->next = malloc(sizeof(*iface));
+ 			if (!iface->next)
+ 				return 0;
+ 
+--- src/conf.h.orig
++++ src/conf.h
+@@ -59,13 +59,14 @@
+ 	int verbose;
+ 	int insecure;
+ 	int no_clobber;
++	int location_trusted;
+ 	enum {
+ 		AXEL_PROGRESS_STYLE_CLASSIC,
+ 		AXEL_PROGRESS_STYLE_ALTERNATIVE,
+ 		AXEL_PROGRESS_STYLE_PERCENTAGE,
+ 	} progress_style;
+ 
+-	if_t *interfaces;
++	axel_if_t *interfaces;
+ 
+ 	sa_family_t ai_family;
+ 
+@@ -78,11 +79,25 @@
+ 
+ 	int add_header_count;
+ 	char add_header[MAX_ADD_HEADERS][MAX_STRING];
++
++	/* Set once a redirect has led somewhere the user didn't name, so
++	   that the headers meant for the host they did name stay behind */
++	bool untrusted_host;
+ } conf_t;
+ 
+ int conf_loadfile(conf_t *conf, const char *file);
+ int conf_init(conf_t *conf);
+ void conf_free(conf_t *conf);
++
++/* Is this one of the headers that carry a credential? */
++bool conf_header_is_private(const char *header);
++
++/* Is there anything among the headers that a redirect shouldn't get? */
++bool conf_has_private_headers(const conf_t *conf);
++
++/* Are two ends of a redirect near enough for a credential to follow? */
++bool conf_credentials_may_follow(int from_proto, const char *from_host,
++				 int to_proto, const char *to_host);
+ 
+ enum {
+ 	HDR_USER_AGENT,
+--- src/conn.c.orig
++++ src/conn.c
+@@ -11,6 +11,7 @@
+   Copyright 2017      Antonio Quartulli
+   Copyright 2017-2018 Ismael Luceno
+   Copyright 2018      Shankar
++  Copyright 2026      SiYu Liu <2028566723@qq.com>
+ 
+   This program is free software; you can redistribute it and/or
+   modify it under the terms of the GNU General Public License
+@@ -48,6 +49,7 @@
+ #include "config.h"
+ #include "axel.h"
+ #include "hash.h"
++#include "http.h"
+ 
+ /**
+  * Convert an URL to a conn_t structure.
+@@ -56,15 +58,16 @@
+ conn_set(conn_t *conn, const char *set_url)
+ {
+ 	char url[MAX_STRING];
++	const char *sep;
+ 	char *i, *j;
+ 
+ 	/* protocol:// */
+-	if ((i = strstr(set_url, "://")) == NULL) {
++	if ((sep = strstr(set_url, "://")) == NULL) {
+ 		conn->proto = PROTO_DEFAULT;
+ 		conn->port = PROTO_DEFAULT_PORT;
+ 		strlcpy(url, set_url, sizeof(url));
+ 	} else {
+-		int proto_len = i - set_url;
++		int proto_len = sep - set_url;
+ 		if (strncmp(set_url, "ftp", proto_len) == 0) {
+ 			conn->proto = PROTO_FTP;
+ 			conn->port = PROTO_FTP_PORT;
+@@ -88,7 +91,7 @@
+                        return 0;
+                }
+ #endif
+-		strlcpy(url, i + 3, sizeof(url));
++		strlcpy(url, sep + 3, sizeof(url));
+ 	}
+ 
+ 	/* Split */
+@@ -124,15 +127,7 @@
+ 		strlcpy(url, i + 1, sizeof(url));
+ 		*conn->pass = 0;
+ 	} else {
+-		/* If not: Fill in defaults */
+-		if (PROTO_IS_FTP(conn->proto)) {
+-			/* Dash the password: Save traffic by trying
+-			   to avoid multi-line responses */
+-			strcpy(conn->user, "anonymous");
+-			strcpy(conn->pass, "mailto:axel@axel.project");
+-		} else {
+-			*conn->user = *conn->pass = 0;
+-		}
++		*conn->user = *conn->pass = 0;
+ 	}
+ 
+ 	/* Password? */
+@@ -164,7 +159,30 @@
+ 		i = conn->host;
+ 	}
+ 
++	if (!*conn->user && !*conn->pass && PROTO_IS_FTP(conn->proto)) {
++		strlcpy(conn->user, "anonymous", sizeof(conn->user));
++		strlcpy(conn->pass, "mailto:axel@axel.project", sizeof(conn->pass));
++	}
++
+ 	return conn->port > 0;
++}
++
++void
++conn_output_filename(const conn_t *conn, char *dst, size_t size)
++{
++	char path[MAX_STRING];
++	char *end;
++	char *sep;
++
++	snprintf(path, sizeof(path), "%s%s", conn->dir, conn->file);
++	http_decode(path);
++
++	end = path + strlen(path);
++	while (end > path + 1 && end[-1] == '/')
++		*--end = 0;
++
++	sep = strrchr(path, '/');
++	strlcpy(dst, sep ? sep + 1 : path, size);
+ }
+ 
+ const char *
+@@ -300,7 +318,8 @@
+ 		conn->tcp = &conn->ftp->data_tcp;
+ 
+ 		if (conn->currentbyte) {
+-			ftp_command(conn->ftp, "REST %jd", conn->currentbyte);
++			ftp_command(conn->ftp, "REST %jd",
++				    (intmax_t)conn->currentbyte);
+ 			if (ftp_wait(conn->ftp) / 100 != 3 &&
+ 			    conn->ftp->status / 100 != 2)
+ 				return 0;
+@@ -314,11 +333,18 @@
+ 			conn->supported ? conn->currentbyte : -1;
+ 		conn->http->lastbyte = conn->lastbyte;
+ 
+-		abuf_setup(conn->http->request, 2048);
++		if (abuf_setup(conn->http->request, 2048) < 0)
++			return 0;
+ 		http_get(conn->http, s);
+-		for (i = 0; i < conn->conf->add_header_count; i++)
+-			http_addheader(conn->http, "%s",
+-				       conn->conf->add_header[i]);
++		for (i = 0; i < conn->conf->add_header_count; i++) {
++			const char *header = conn->conf->add_header[i];
++
++			if (conn->conf->untrusted_host &&
++			    conf_header_is_private(header))
++				continue;
++
++			http_addheader(conn->http, "%s", header);
++		}
+ 	}
+ 	return 1;
+ }
+@@ -331,11 +357,28 @@
+ 			return 0;
+ 		return ftp_wait(conn->ftp) / 100 == 1;
+ 	} else {
+-		abuf_setup(conn->http->headers, 1024);
+-		if (!http_exec(conn->http))
+-			return 0;
++		int result = http_exec(conn->http);
++		if (result <= 0)
++			return result;
+ 		return conn->http->status / 100 == 2;
+ 	}
++}
++
++bool
++conn_pending(conn_t *conn)
++{
++	return tcp_pending(conn->tcp) ||
++	       (conn->tcp == &conn->http->tcp && conn->http->status == 204);
++}
++
++ssize_t
++conn_read(conn_t *conn, void *buffer, int size, bool *complete)
++{
++	if (conn->tcp == &conn->http->tcp)
++		return http_read_body(conn->http, buffer, size, complete);
++	ssize_t bytes = tcp_read(conn->tcp, buffer, size);
++	*complete = bytes == 0;
++	return bytes;
+ }
+ 
+ static
+@@ -414,10 +457,51 @@
+ 	return 0;
+ }
+ 
++/* Point a connection at the target of a redirect.
++ *
++ * Where that lands decides whether the credential-bearing headers keep being
++ * sent, which is conf_credentials_may_follow's question; --location-trusted
++ * says to send them wherever it went, the way curl's option of the same name
++ * does. */
++static
++int
++conn_redirect(conn_t *conn, const char *url)
++{
++	char host[sizeof(conn->host)];
++	int proto = conn->proto;
++
++	strlcpy(host, conn->host, sizeof(host));
++
++	if (!conn_set(conn, url))
++		return 0;
++
++	if (conn->conf->location_trusted)
++		return 1;
++	if (conn->conf->untrusted_host) {
++		*conn->user = *conn->pass = 0;
++		return 1;
++	}
++
++	if (conf_credentials_may_follow(proto, host, conn->proto, conn->host))
++		return 1;
++
++	conn->conf->untrusted_host = true;
++	*conn->user = *conn->pass = 0;
++	if (conf_has_private_headers(conn->conf))
++		fprintf(stderr, _("Redirected away from the host asked for, "
++				  "not passing on the headers that carry "
++				  "credentials.\n"));
++
++	return 1;
++}
++
+ /* Get file size and other information */
+ int
+ conn_info(conn_t *conn)
+ {
++	/* A redirect or a previous protocol must not leave its filename here */
++	conn->output_filename[0] = '\0';
++
+ 	/* It's all a bit messed up.. But it works. */
+ 	if (PROTO_IS_FTP(conn->proto) && !conn->proxy) {
+ 		return conn_info_ftp(conn);
+@@ -438,10 +522,12 @@
+ 		pthread_mutex_unlock(&conn->lock);
+ 		if (!setup_ret)
+ 			return 0;
+-		conn_exec(conn);
++		int exec_ret = http_exec(conn->http);
+ 		conn_disconnect(conn);
+-
+-		http_filename(conn->http, conn->output_filename);
++		if (exec_ret <= 0) {
++			urlseq_teardown(&urlseq);
++			return 0;
++		}
+ 
+ 		/* Code 3xx == redirect */
+ 		if (conn->http->status / 100 != 3)
+@@ -463,9 +549,8 @@
+ 			strlcpy(s, conn->http->headers->p, sizeof(s));
+ 		}
+ 
+-		if (!conn_set(conn, s)) {
+-			return 0;
+-		}
++		if (!conn_redirect(conn, s))
++			return 0;
+ 
+ 		/* check if the download has been redirected to FTP and
+ 		 * report it back to the caller */
+@@ -491,6 +576,9 @@
+ 	/* Check for non-recoverable errors */
+ 	if (conn->http->status != 416 && conn->http->status / 100 != 2)
+ 		return 0;
++
++	http_filename(conn->http, conn->output_filename,
++		      sizeof(conn->output_filename));
+ 
+ 	conn->size = http_size_from_range(conn->http);
+ 	/* We assume partial requests are supported if a Content-Range
+@@ -502,6 +590,7 @@
+ 		/* Sanity check */
+ 		switch (conn->http->status) {
+ 		case 200: /* OK -> unsupported */
++		case 204: /* No Content */
+ 		case 416: /* Range Not Satisfiable -> broken? */
+ 			conn->supported = false;
+ 		case 206: /* Partial Content */
+@@ -527,7 +616,7 @@
+ int
+ conn_info_status_get(char *msg, size_t size, conn_t *conn)
+ {
+-	if (is_proto_http(conn->proto)) {
++	if ((is_proto_http(conn->proto) || conn->proxy) && conn->http->status) {
+ 		char *p = conn->http->headers->p;
+ 		size_t len = strcspn(p, "\r\n");
+ 		if (len > 13) {
+--- src/conn.h.orig
++++ src/conn.h
+@@ -100,7 +100,8 @@
+ 	tcp_t *tcp;
+ 	bool enabled;
+ 	bool supported;
+-	int last_transfer;
++	bool fatal;
++	double last_transfer;
+ 	char *message;
+ 	char *local_if;
+ 
+@@ -110,11 +111,14 @@
+ } conn_t;
+ 
+ int conn_set(conn_t *conn, const char *set_url);
++void conn_output_filename(const conn_t *conn, char *dst, size_t size);
+ int conn_url(char *dst, size_t len, conn_t *conn);
+ void conn_disconnect(conn_t *conn);
+ int conn_init(conn_t *conn);
+ int conn_setup(conn_t *conn);
+ int conn_exec(conn_t *conn);
++bool conn_pending(conn_t *conn);
++ssize_t conn_read(conn_t *conn, void *buffer, int size, bool *complete);
+ int conn_info(conn_t *conn);
+ int conn_info_status_get(char *msg, size_t size, conn_t *conn);
+ const char *scheme_from_proto(int proto);
+--- src/ftp.c.orig
++++ src/ftp.c
+@@ -116,7 +116,7 @@
+ off_t
+ ftp_size(ftp_t *conn, char *file, int maxredir, unsigned io_timeout)
+ {
+-	off_t i, j, size = MAX_STRING;
++	intmax_t i, j, size = MAX_STRING;
+ 	char *reply, *s, fn[MAX_STRING];
+ 
+ 	/* Try the SIZE command first, if possible */
+--- src/http.c.orig
++++ src/http.c
+@@ -13,6 +13,7 @@
+   Copyright 2017      David Polverari
+   Copyright 2017-2019 Ismael Luceno
+   Copyright 2018-2019 Shankar
++  Copyright 2026      SiYu Liu <2028566723@qq.com>
+ 
+   This program is free software; you can redistribute it and/or
+   modify it under the terms of the GNU General Public License
+@@ -49,8 +50,11 @@
+ 
+ #include "config.h"
+ #include "axel.h"
++#include "http_params.h"
+ 
+ #define HDR_CHUNK 512
++#define MAX_HEADERS (64 * 1024)
++#define MAX_INFORMATIONAL 8
+ 
+ inline static int
+ is_default_port(int proto, int port)
+@@ -61,45 +65,65 @@
+ 		port == PROTO_HTTPS_PORT));
+ }
+ 
+-inline static char
++inline static int
+ chain_next(const char ***p)
+ {
+ 	while (**p && !***p)
+ 		++(*p);
+-	return **p ? *(**p)++ : 0;
+-}
+-
+-static void
+-http_auth_token(char *token, const char *user, const char *pass)
+-{
+-	const char base64_encode[64] =
++	return **p ? (unsigned char)*((**p)++) : -1;
++}
++
++static int
++http_auth_token(char *token, size_t token_len,
++		const char *user, const char *pass)
++{
++	static const char base64_encode[] =
+ 	    "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+ 	    "abcdefghijklmnopqrstuvwxyz" "0123456789+/";
+ 	const char *auth[] = { user, ":", pass, NULL };
+ 	const char **p = auth;
++	size_t user_len = strlen(user);
++	size_t pass_len = strlen(pass);
++	size_t input_len, output_len, blocks;
++
++	if (!token_len || user_len + 1 < user_len ||
++	    user_len + 1 > SIZE_MAX - pass_len)
++		return 0;
++	input_len = user_len + 1 + pass_len;
++	if (input_len > SIZE_MAX - 2)
++		return 0;
++	blocks = (input_len + 2) / 3;
++	if (blocks > SIZE_MAX / 4)
++		return 0;
++	output_len = 4 * blocks;
++	if (output_len >= token_len)
++		return 0;
+ 
+ 	while (*p) {
+-		char a = chain_next(&p);
+-		if (!a)
++		int a = chain_next(&p);
++		if (a < 0)
+ 			break;
+ 		*token++ = base64_encode[a >> 2];
+-		char b = chain_next(&p);
+-		*token++ = base64_encode[((a & 3) << 4) | (b >> 4)];
+-		if (!b) {
++		int b = chain_next(&p);
++		if (b < 0) {
++			*token++ = base64_encode[(a & 3) << 4];
+ 			*token++ = '=';
+ 			*token++ = '=';
+ 			break;
+ 		} else {
+-			char c = chain_next(&p);
++			*token++ = base64_encode[((a & 3) << 4) | (b >> 4)];
++			int c = chain_next(&p);
+ 			*token++ = base64_encode[((b & 15) << 2)
+-						 | (c >> 6)];
+-			if (!c) {
++							 | (c < 0 ? 0 : c >> 6)];
++			if (c < 0) {
+ 				*token++ = '=';
+ 				break;
+ 			} else
+ 				*token++ = base64_encode[c & 63];
+ 		}
+ 	}
++	*token = 0;
++	return 1;
+ }
+ 
+ int
+@@ -107,7 +131,7 @@
+ 	     char *user, char *pass, unsigned io_timeout)
+ {
+ 	const char *puser = NULL, *ppass = "";
+-	conn_t tconn[1];
++	conn_t tconn[1] = {{0}};
+ 
+ 	strlcpy(conn->host, host, sizeof(conn->host));
+ 	conn->port = port;
+@@ -132,14 +156,18 @@
+ 
+ 	if (*user == 0) {
+ 		*conn->auth = 0;
+-	} else {
+-		http_auth_token(conn->auth, user, pass);
++	} else if (!http_auth_token(conn->auth, sizeof(conn->auth), user,
++					pass)) {
++		fprintf(stderr, _("HTTP credentials are too long.\n"));
++		return 0;
+ 	}
+ 
+ 	if (!conn->proxy || !puser || *puser == 0) {
+ 		*conn->proxy_auth = 0;
+-	} else {
+-		http_auth_token(conn->proxy_auth, puser, ppass);
++	} else if (!http_auth_token(conn->proxy_auth,
++				   sizeof(conn->proxy_auth), puser, ppass)) {
++		fprintf(stderr, _("Proxy credentials are too long.\n"));
++		return 0;
+ 	}
+ 
+ 	return 1;
+@@ -166,23 +194,22 @@
+ 	if (conn->proxy) {
+ 		const char *proto = scheme_from_proto(conn->proto);
+ 		if (is_default_port(conn->proto, conn->port)) {
+-			http_addheader(conn, "GET %s%s%s%s%s HTTP/1.0", proto,
++			http_addheader(conn, "GET %s%s%s%s%s HTTP/1.1", proto,
+ 					prefix, conn->host, postfix, lurl);
+ 		} else {
+-			http_addheader(conn, "GET %s%s%s%s:%i%s HTTP/1.0",
++			http_addheader(conn, "GET %s%s%s%s:%i%s HTTP/1.1",
+ 					proto, prefix, conn->host, postfix,
+ 					conn->port, lurl);
+ 		}
+ 	} else {
+-		http_addheader(conn, "GET %s HTTP/1.0", lurl);
+-		if (is_default_port(conn->proto, conn->port)) {
+-			http_addheader(conn, "Host: %s%s%s", prefix,
+-					conn->host, postfix);
+-		} else {
+-			http_addheader(conn, "Host: %s%s%s:%i", prefix,
+-					conn->host, postfix, conn->port);
+-		}
+-	}
++		http_addheader(conn, "GET %s HTTP/1.1", lurl);
++	}
++	if (is_default_port(conn->proto, conn->port))
++		http_addheader(conn, "Host: %s%s%s", prefix, conn->host, postfix);
++	else
++		http_addheader(conn, "Host: %s%s%s:%i", prefix, conn->host,
++			       postfix, conn->port);
++	http_addheader(conn, "Connection: close");
+ 	if (*conn->auth)
+ 		http_addheader(conn, "Authorization: Basic %s", conn->auth);
+ 	if (*conn->proxy_auth)
+@@ -192,10 +219,11 @@
+ 	http_addheader(conn, "Accept-Encoding: identity");
+ 	if (conn->lastbyte && conn->firstbyte >= 0) {
+ 		http_addheader(conn, "Range: bytes=%jd-%jd",
+-			       conn->firstbyte, conn->lastbyte - 1);
++			       (intmax_t)conn->firstbyte,
++			       (intmax_t)(conn->lastbyte - 1));
+ 	} else if (conn->firstbyte >= 0) {
+ 		http_addheader(conn, "Range: bytes=%jd-",
+-			       conn->firstbyte);
++			       (intmax_t)conn->firstbyte);
+ 	}
+ }
+ 
+@@ -215,135 +243,353 @@
+ 	}
+ }
+ 
++static bool
++http_valid_field(const char *line)
++{
++	size_t len = strspn(line, "!#$%&'*+-.^_`|~"
++			    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
++	return len && line[len] == ':';
++}
++
++/* Each header block is read without consuming any of the body. */
++static int
++http_read_headers(http_t *conn, size_t *wire_bytes)
++{
++	size_t len = 0;
++	bool saw_cr = false;
++
++	conn->headers->p[0] = '\0';
++	while (*wire_bytes < MAX_HEADERS) {
++		unsigned char c;
++		if (tcp_read(&conn->tcp, &c, 1) != 1) {
++			fprintf(stderr, _("Connection gone.\n"));
++			return 0;
++		}
++		++*wire_bytes;
++		if (c == '\r' && !saw_cr) {
++			saw_cr = true;
++			continue;
++		}
++		if ((saw_cr && c != '\n') ||
++		    (c < ' ' && c != '\t' && c != '\n') || c == 0x7f)
++			return -1;
++		saw_cr = false;
++
++		if (c == '\n' && len && conn->headers->p[len - 1] == '\n')
++			return 1;
++		if (len + 1 >= MAX_HEADERS)
++			return -1;
++		if (len + 1 >= conn->headers->len &&
++		    abuf_setup(conn->headers, min(conn->headers->len + HDR_CHUNK,
++						  (size_t)MAX_HEADERS)) < 0)
++			return 0;
++		conn->headers->p[len++] = c;
++		conn->headers->p[len] = '\0';
++	}
++	return -1;
++}
++
++static int
++http_status(const char *headers)
++{
++	const char *end = strchr(headers, '\n');
++	if (!end || end - headers < 12 || strncmp(headers, "HTTP/1.", 7) ||
++	    headers[7] < '0' || headers[7] > '9' || headers[8] != ' ' ||
++	    headers[9] < '1' || headers[9] > '5' ||
++	    headers[10] < '0' || headers[10] > '9' ||
++	    headers[11] < '0' || headers[11] > '9' ||
++	    (headers + 12 < end && headers[12] != ' '))
++		return 0;
++
++	for (const char *line = end + 1; *line; line = strchr(line, '\n') + 1)
++		if (!http_valid_field(line))
++			return 0;
++
++	return (headers[9] - '0') * 100 + (headers[10] - '0') * 10 +
++	       (headers[11] - '0');
++}
++
++static const char *
++http_find_header(const char *line, const char *header)
++{
++	size_t len = strlen(header);
++	for (; *line; line = strchr(line, '\n') + 1)
++		if (strncasecmp(line, header, len) == 0)
++			return line + len;
++	return NULL;
++}
++
++const char *
++http_header(const http_t *conn, const char *header)
++{
++	return http_find_header(conn->headers->p, header);
++}
++
++static bool
++http_decimal(const char **p, intmax_t *value)
++{
++	char *end;
++	if (**p < '0' || **p > '9')
++		return false;
++	errno = 0;
++	*value = strtoimax(*p, &end, 10);
++	*p = end;
++	return errno != ERANGE;
++}
++
++/* Return -2 if absent or superseded by Transfer-Encoding, -1 if invalid. */
++off_t
++http_size(http_t *conn)
++{
++	const char *p = http_header(conn, "Content-Length:");
++	intmax_t size;
++	if (conn->chunked || !p)
++		return -2;
++	p += strspn(p, " \t");
++	if (!http_decimal(&p, &size) || size >= LLONG_MAX ||
++	    p[strspn(p, " \t")] != '\n' ||
++	    http_find_header(strchr(p, '\n') + 1, "Content-Length:"))
++		return -1;
++	return size;
++}
++
++static bool
++http_chunked_range_matches(http_t *conn)
++{
++	if (conn->status != 206)
++		return conn->firstbyte < 0 || conn->lastbyte == 0;
++
++	const char *p = http_header(conn, "Content-Range:");
++	intmax_t first, last, total;
++	if (!p || conn->firstbyte < 0)
++		return false;
++	p += strspn(p, " \t");
++	if (strncasecmp(p, "bytes ", 6))
++		return false;
++	p += 6;
++	if (!http_decimal(&p, &first) || *p++ != '-' ||
++	    !http_decimal(&p, &last) || *p++ != '/' ||
++	    first != conn->firstbyte || last < first ||
++	    (conn->lastbyte && last != conn->lastbyte - 1))
++		return false;
++	if (*p == '*')
++		p++;
++	else if (!http_decimal(&p, &total) || total <= last || total >= LLONG_MAX)
++		return false;
++	if (p[strspn(p, " \t")] != '\n' ||
++	    http_find_header(strchr(p, '\n') + 1, "Content-Range:"))
++		return false;
++	conn->chunk.range_remaining = (uintmax_t)(last - first) + 1;
++	return true;
++}
++
++/* Return 1 on a final response, 0 on an I/O failure, or -1 on invalid framing. */
+ int
+ http_exec(http_t *conn)
+ {
+-	char *s2;
+-
++	conn->status = 0;
++	conn->chunked = false;
++	conn->chunk.phase = HTTP_CHUNK_SIZE;
++	conn->chunk.remaining = 0;
++	conn->chunk.range_remaining = 0;
++	conn->chunk.line_len = 0;
++	conn->chunk.trailer_bytes = 0;
++	conn->chunk.saw_cr = false;
++	if (abuf_setup(conn->headers, 1024) < 0 ||
++	    abuf_strcat(conn->request, "\r\n") < 0)
++		return 0;
+ #ifndef NDEBUG
+ 	fprintf(stderr, "--- Sending request ---\n%s--- End of request ---\n",
+ 		conn->request->p);
+ #endif
+-
+-	strlcat(conn->request->p, "\r\n", conn->request->len);
+-
+ 	const size_t reqlen = strlen(conn->request->p);
+-	size_t nwrite = 0;
+-	while (nwrite < reqlen) {
+-		ssize_t tmp;
+-		tmp = tcp_write(&conn->tcp, conn->request->p + nwrite,
+-				reqlen - nwrite);
+-		if (tmp < 0) {
+-			if (errno == EINTR || errno == EAGAIN)
++	for (size_t sent = 0; sent < reqlen;) {
++		ssize_t bytes = tcp_write(&conn->tcp, conn->request->p + sent,
++					  reqlen - sent);
++		if (bytes <= 0) {
++			if (bytes < 0 && errno == EINTR)
+ 				continue;
+-			fprintf(stderr,
+-				_("Connection gone while writing.\n"));
++			fprintf(stderr, _("Connection gone while writing.\n"));
+ 			return 0;
+ 		}
+-		nwrite += tmp;
+-	}
+-
+-	*conn->headers->p = 0;
+-
+-	/* Read the headers byte by byte to make sure we don't touch the
+-	   actual data */
+-	for (char *s = conn->headers->p;;) {
+-		if (tcp_read(&conn->tcp, s, 1) <= 0) {
+-			fprintf(stderr, _("Connection gone.\n"));
++		sent += bytes;
++	}
++
++	size_t wire_bytes = 0;
++	for (unsigned informational = 0;; informational++) {
++		int result = http_read_headers(conn, &wire_bytes);
++		if (!result)
+ 			return 0;
++		if (result < 0)
++			goto invalid;
++		conn->status = http_status(conn->headers->p);
++#ifndef NDEBUG
++		fprintf(stderr, "--- Reply headers ---\n%s--- End of headers ---\n",
++			conn->headers->p);
++#endif
++		if (conn->status >= 200)
++			break;
++		if (!conn->status || conn->status == 101 || informational >= MAX_INFORMATIONAL)
++			goto invalid;
++	}
++
++	/* Redirect and error bodies are discarded by the caller. */
++	if (conn->status / 100 != 2 || conn->status == 204)
++		return 1;
++
++	const char *encoding = http_header(conn, "Transfer-Encoding:");
++	if (encoding) {
++		encoding += strspn(encoding, " \t");
++		if (strncasecmp(encoding, "chunked", 7) ||
++		    encoding[7 + strspn(encoding + 7, " \t")] != '\n' ||
++		    http_find_header(strchr(encoding, '\n') + 1, "Transfer-Encoding:"))
++			goto invalid;
++		conn->chunked = true;
++		if (!http_chunked_range_matches(conn))
++			goto invalid;
++	} else if (http_size(conn) == -1) {
++		goto invalid;
++	}
++	return 1;
++
++ invalid:
++	conn->status = 0;
++	fprintf(stderr, _("Invalid or unsupported HTTP response framing.\n"));
++	return -1;
++}
++
++/* Feed one byte into a bounded, CRLF-terminated framing line. */
++static int
++http_chunk_line(http_chunk_t *chunk, unsigned char c)
++{
++	if (chunk->saw_cr) {
++		if (c != '\n')
++			return -1;
++		chunk->saw_cr = false;
++		chunk->line[chunk->line_len] = '\0';
++		return 1;
++	}
++	if (c == '\r') {
++		chunk->saw_cr = true;
++		return 0;
++	}
++	if ((c < ' ' && c != '\t') || c == 0x7f ||
++	    chunk->line_len >= sizeof(chunk->line) - 1)
++		return -1;
++	chunk->line[chunk->line_len++] = c;
++	return 0;
++}
++
++static bool
++http_chunk_size(http_chunk_t *chunk)
++{
++	char *end;
++	const char *line = chunk->line;
++	if (!isxdigit((unsigned char)line[0]) ||
++	    (line[0] == '0' && (line[1] == 'x' || line[1] == 'X')))
++		return false;
++	errno = 0;
++	chunk->remaining = strtoumax(line, &end, 16);
++	return errno != ERANGE && (!*end || end[strspn(end, " \t")] == ';');
++}
++
++static bool
++http_chunk_framing(http_chunk_t *chunk, unsigned char c)
++{
++	if (chunk->phase == HTTP_CHUNK_TRAILERS &&
++	    ++chunk->trailer_bytes > MAX_HEADERS)
++		return false;
++	if (chunk->phase == HTTP_CHUNK_DELIMITER && c != (chunk->saw_cr ? '\n' : '\r'))
++		return false;
++	int status = http_chunk_line(chunk, c);
++	if (status <= 0)
++		return status == 0;
++
++	switch (chunk->phase) {
++	case HTTP_CHUNK_SIZE:
++		if (!http_chunk_size(chunk))
++			return false;
++		chunk->phase = chunk->remaining ? HTTP_CHUNK_DATA : HTTP_CHUNK_TRAILERS;
++		break;
++	case HTTP_CHUNK_DELIMITER:
++		chunk->phase = HTTP_CHUNK_SIZE;
++		break;
++	case HTTP_CHUNK_TRAILERS:
++		if (!chunk->line_len)
++			chunk->phase = HTTP_CHUNK_DONE;
++		else if (!http_valid_field(chunk->line))
++			return false;
++		break;
++	default:
++		return false;
++	}
++	chunk->line_len = 0;
++	return true;
++}
++
++/* Decode in place, keeping partial framing across reads. A framing-only read
++ * can return zero without completing the response. */
++ssize_t
++http_read_body(http_t *conn, void *buffer, int size, bool *complete)
++{
++	*complete = conn->status == 204 || conn->chunk.phase == HTTP_CHUNK_DONE;
++	if (*complete)
++		return 0;
++
++	ssize_t bytes = tcp_read(&conn->tcp, buffer, size);
++	if (!conn->chunked) {
++		*complete = bytes == 0;
++		return bytes;
++	}
++	if (bytes <= 0)
++		return -1;
++
++	http_chunk_t *chunk = &conn->chunk;
++	char *out = buffer, *in = buffer, *end = in + bytes;
++	while (in < end && chunk->phase != HTTP_CHUNK_DONE) {
++		if (chunk->phase == HTTP_CHUNK_DATA) {
++			size_t len = min((uintmax_t)(end - in), chunk->remaining);
++			memmove(out, in, len);
++			in += len;
++			out += len;
++			chunk->remaining -= len;
++			if (!chunk->remaining)
++				chunk->phase = HTTP_CHUNK_DELIMITER;
++		} else if (!http_chunk_framing(chunk, (unsigned char)*in++)) {
++			return -1;
+ 		}
+-
+-		if (*s == '\r') {
+-			continue;
+-		} else if (*s == '\n') {
+-			if (s > conn->headers->p && s[-1] == '\n') {
+-				*s = 0;
+-				break;
+-			}
+-		}
+-		s++;
+-
+-		size_t pos = s - conn->headers->p;
+-		if (pos + 10 < conn->headers->len) {
+-			int tmp = abuf_setup(conn->headers,
+-					     conn->headers->len + HDR_CHUNK);
+-			if (tmp < 0) {
+-				fprintf(stderr, "Out of memory\n");
+-				return 0;
+-			}
+-			s = conn->headers->p + pos;
+-		}
+-	}
+-
+-#ifndef NDEBUG
+-	fprintf(stderr, "--- Reply headers ---\n%s--- End of headers ---\n",
+-		conn->headers->p);
+-#endif
+-
+-	sscanf(conn->headers->p, "%*s %3i", &conn->status);
+-	s2 = strchr(conn->headers->p, '\n');
+-	if (s2)
+-		*s2 = 0;
+-	const size_t reslen = s2 - conn->headers->p + 1;
+-	if (conn->request->len < reqlen) {
+-		int ret = abuf_setup(conn->request, reslen);
+-		if (ret < 0)
+-			return 0;
+-	}
+-	memcpy(conn->request->p, conn->headers->p, reslen);
+-	*s2 = '\n';
+-
+-	return 1;
+-}
+-
+-const char *
+-http_header(const http_t *conn, const char *header)
+-{
+-	const char *p = conn->headers->p;
+-	size_t hlen = strlen(header);
+-
+-	do {
+-		if (strncasecmp(p, header, hlen) == 0)
+-			return p + hlen;
+-		while (*p != '\n' && *p)
+-			p++;
+-		if (*p == '\n')
+-			p++;
+-	}
+-	while (*p);
+-
+-	return NULL;
+-}
+-
+-off_t
+-http_size(http_t *conn)
+-{
+-	const char *i;
+-	off_t j;
+-
+-	if ((i = http_header(conn, "Content-Length:")) == NULL)
+-		return -2;
+-
+-	sscanf(i, "%jd", &j);
+-	return j;
++	}
++	*complete = chunk->phase == HTTP_CHUNK_DONE;
++	ssize_t decoded = out - (char *)buffer;
++	if (conn->status == 206) {
++		if ((uintmax_t)decoded > chunk->range_remaining)
++			return -1;
++		chunk->range_remaining -= decoded;
++		if (chunk->remaining > chunk->range_remaining ||
++		    (*complete && chunk->range_remaining))
++			return -1;
++	}
++	return decoded;
+ }
+ 
+ off_t
+ http_size_from_range(http_t *conn)
+ {
+ 	const char *i;
+-	if ((i = http_header(conn, "Content-Range:")) == NULL)
++	if ((conn->chunked && conn->status != 206) ||
++	    (i = http_header(conn, "Content-Range:")) == NULL)
+ 		return -2;
+ 
+-	i = strchr(i, '/');
+-	if (!i++)
++	const char *slash = strchr(i, '/');
++	if (!slash || slash > strchr(i, '\n'))
+ 		return -2;
+-
+-	off_t j = strtoll(i, NULL, 10);
+-	if (!j && *i != '0')
++	i = slash + 1;
++	intmax_t size;
++	if (!http_decimal(&i, &size) || size >= LLONG_MAX ||
++	    i[strspn(i, " \t")] != '\n')
+ 		return -3;
+ 
+-	return j;
++	return size;
+ }
+ 
+ /**
+@@ -355,30 +601,11 @@
+  * Content-Disposition: attachment; filename="filename.jpg"
+  */
+ void
+-http_filename(const http_t *conn, char *filename)
+-{
+-	const char *h;
+-	if ((h = http_header(conn, "Content-Disposition:")) != NULL) {
+-		sscanf(h, "%*s%*[ \t]filename%*[ \t=\"\'-]%254[^;\n\"\']",
+-		       filename);
+-		/* Trim spaces at the end of string */
+-		const char space[] = "\t ";
+-		for (char *n, *p = filename; (p = strpbrk(p, space)); p = n) {
+-			n = p + strspn(p, space);
+-			if (!*n) {
+-				*p = 0;
+-				break;
+-			}
+-		}
+-
+-		/* Replace common invalid characters in filename
+-		   https://en.wikipedia.org/wiki/Filename#Reserved_characters_and_words */
+-		const char invalid[] = "/\\?%*:|<>";
+-		const char replacement = '_';
+-		for (char *i = filename; (i = strpbrk(i, invalid)); i++) {
+-			*i = replacement;
+-		}
+-	}
++http_filename(const http_t *conn, char *filename, size_t size)
++{
++	const char *header = http_header(conn, "Content-Disposition:");
++
++	http_content_disposition_filename(header, filename, size);
+ }
+ 
+ inline static char
+@@ -389,20 +616,6 @@
+ 	if (n >= 'a')
+ 		n -= 'a' - 'A';
+ 	return n - 'A' + 10;
+-}
+-
+-inline static char
+-encode_nibble(char n)
+-{
+-	return n > 9 ? n + 'a' - 10 : n + '0';
+-}
+-
+-inline static void
+-encode_byte(char dst[3], char n)
+-{
+-	*dst++ = '%';
+-	*dst++ = encode_nibble(n >> 4);
+-	*dst = encode_nibble(n & 15);
+ }
+ 
+ /* Decode%20a%20file%20name */
+--- src/http.h.orig
++++ src/http.h
+@@ -8,6 +8,7 @@
+   Copyright 2016      Stephen Thirlwall
+   Copyright 2017      Antonio Quartulli
+   Copyright 2017-2019 Ismael Luceno
++  Copyright 2026      SiYu Liu <2028566723@qq.com>
+ 
+   This program is free software; you can redistribute it and/or
+   modify it under the terms of the GNU General Public License
+@@ -45,6 +46,26 @@
+ #ifndef AXEL_HTTP_H
+ #define AXEL_HTTP_H
+ 
++#define HTTP_CHUNK_LINE_MAX 8192
++
++enum http_chunk_phase {
++	HTTP_CHUNK_SIZE,
++	HTTP_CHUNK_DATA,
++	HTTP_CHUNK_DELIMITER,
++	HTTP_CHUNK_TRAILERS,
++	HTTP_CHUNK_DONE,
++};
++
++typedef struct {
++	enum http_chunk_phase phase;
++	uintmax_t remaining;
++	uintmax_t range_remaining;
++	size_t line_len;
++	size_t trailer_bytes;
++	bool saw_cr;
++	char line[HTTP_CHUNK_LINE_MAX];
++} http_chunk_t;
++
+ typedef struct {
+ 	char host[MAX_STRING];
+ 	char auth[MAX_STRING];
+@@ -56,6 +77,8 @@
+ 	off_t firstbyte;
+ 	off_t lastbyte;
+ 	int status;
++	bool chunked;
++	http_chunk_t chunk;
+ 	tcp_t tcp;
+ 	char *local_if;
+ } http_t;
+@@ -69,8 +92,9 @@
+ #endif /* __GNUC__ */
+ void http_addheader(http_t *conn, const char *format, ...);
+ int http_exec(http_t *conn);
++ssize_t http_read_body(http_t *conn, void *buffer, int size, bool *complete);
+ const char *http_header(const http_t *conn, const char *header);
+-void http_filename(const http_t *conn, char *filename);
++void http_filename(const http_t *conn, char *filename, size_t size);
+ off_t http_size(http_t *conn);
+ off_t http_size_from_range(http_t *conn);
+ void http_decode(char *s);
+--- /dev/null
++++ src/http_params.c
+@@ -0,0 +1,605 @@
++/*
++  Axel -- A lighter download accelerator for Linux and other Unices
++
++  Copyright 2026 SiYu Liu <2028566723@qq.com>
++
++  This program is free software; you can redistribute it and/or
++  modify it under the terms of the GNU General Public License
++  as published by the Free Software Foundation; either version 2
++  of the License, or (at your option) any later version.
++
++  In addition, as a special exception, the copyright holders give
++  permission to link the code of portions of this program with the
++  OpenSSL library under certain conditions as described in each
++  individual source file, and distribute linked combinations including
++  the two.
++
++  You must obey the GNU General Public License in all respects for all
++  of the code used other than OpenSSL. If you modify file(s) with this
++  exception, you may extend this exception to your version of the
++  file(s), but you are not obligated to do so. If you do not wish to do
++  so, delete this exception statement from your version. If you delete
++  this exception statement from all source files in the program, then
++  also delete it here.
++
++  This program is distributed in the hope that it will be useful,
++  but WITHOUT ANY WARRANTY; without even the implied warranty of
++  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++  GNU General Public License for more details.
++
++  You should have received a copy of the GNU General Public License
++  along with this program; if not, write to the Free Software
++  Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301,
++ USA.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++/* HTTP response header parameter parsing. */
++
++#include "config.h"
++
++#include "http_params.h"
++
++#include <stdbool.h>
++#include <string.h>
++#include <strings.h>
++
++static const char *
++skip_whitespace(const char *p, const char *end)
++{
++	while (p < end && (*p == ' ' || *p == '\t'))
++		p++;
++
++	return p;
++}
++
++bool
++http_find_parameter(const char *header, const char *name,
++		    struct http_parameter *parameter)
++{
++	const char *end;
++	const char *p;
++	size_t wanted_length;
++
++	if (!header || !name || !*name || !parameter) {
++		return false;
++	}
++
++	end = header + strcspn(header, "\r\n");
++	wanted_length = strlen(name);
++	p = header;
++
++	// NOTE: skip attachment
++	while (p < end && *p != ';') {
++		p++;
++	}
++
++	while (p < end) {
++		const char *name_start;
++		const char *name_end;
++		const char *value_start;
++		const char *value_end;
++		bool quoted = false;
++		bool valid = true;
++
++		p++;		// skip ';'
++		p = skip_whitespace(p, end);
++		name_start = p;
++
++		while (p < end && *p != '=' && *p != ';')
++			p++;
++
++		name_end = p;
++		while (name_end > name_start &&
++		       (name_end[-1] == ' ' || name_end[-1] == '\t')) {
++			name_end--;
++		}
++
++		if (p == end)
++			break;
++		if (*p == ';')
++			continue;
++
++		p++;
++		p = skip_whitespace(p, end);
++
++		if (p < end && *p == '"') {
++			quoted = true;
++			p++;
++			value_start = p;
++
++			while (p < end && *p != '"') {
++				if (*p == '\\') {
++					if (p + 1 == end) {
++						valid = false;
++						p = end;
++						break;
++					}
++					p += 2;
++				} else {
++					p++;
++				}
++			}
++
++			value_end = p;
++			if (p == end) {
++				valid = false;
++			} else {
++				p++;
++				p = skip_whitespace(p, end);
++
++				if (p < end && *p != ';') {
++					valid = false;
++					while (p < end && *p != ';') {
++						p++;
++					}
++				}
++			}
++		} else {
++			value_start = p;
++			while (p < end && *p != ';')
++				p++;
++
++			value_end = p;
++			while (value_end > value_start &&
++			       (value_end[-1] == ' '
++				|| value_end[-1] == '\t')) {
++				value_end--;
++			}
++		}
++
++		if (valid && (size_t) (name_end - name_start) == wanted_length
++		    && strncasecmp(name_start, name, wanted_length) == 0) {
++			parameter->value = value_start;
++			parameter->length = (size_t) (value_end - value_start);
++			parameter->quoted = quoted;
++			return true;
++		}
++	}
++
++	return false;
++}
++
++bool
++http_copy_parameter(char *dest, size_t size,
++		    const struct http_parameter *parameter)
++{
++	size_t output_length = 0;
++	size_t i;
++	size_t j;
++
++	if (!dest || !size || !parameter || !parameter->value)
++		return false;
++
++	for (i = 0; i < parameter->length; i++) {
++		if (parameter->quoted && parameter->value[i] == '\\') {
++			i++;
++			if (i == parameter->length)
++				return false;
++		}
++
++		output_length++;
++	}
++
++	if (output_length >= size)
++		return false;
++
++	for (i = 0, j = 0; i < parameter->length; i++) {
++		if (parameter->quoted && parameter->value[i] == '\\')
++			i++;
++
++		dest[j] = parameter->value[i];
++		j++;
++	}
++	dest[j] = '\0';
++
++	return true;
++}
++
++// transfer a ASCII hex char to 0-15. return -1 if it is not a hex char
++static int
++hexadecimal_value(unsigned char c)
++{
++	if ('0' <= c && c <= '9')
++		return c - '0';
++	if ('A' <= c && c <= 'F')
++		return c - 'A' + 10;
++	if ('a' <= c && c <= 'f')
++		return c - 'a' + 10;
++
++	return -1;
++}
++
++static bool
++is_attribute_character(unsigned char c)
++{
++	if (('A' <= c && c <= 'Z') || ('a' <= c && c <= 'z') ||
++	    ('0' <= c && c <= '9'))
++		return true;
++
++	switch (c) {
++	case '!':
++	case '#':
++	case '$':
++	case '&':
++	case '+':
++	case '-':
++	case '.':
++	case '^':
++	case '_':
++	case '`':
++	case '|':
++	case '~':
++		return true;
++	default:
++		return false;
++	}
++}
++
++static bool
++read_extended_byte(const char **cursor, const char *end, unsigned char *byte)
++{
++	const char *p = *cursor;
++
++	if (p == end)
++		return false;
++
++	if (*p == '%') {
++		int high;
++		int low;
++
++		if (end - p < 3)
++			return false;
++
++		high = hexadecimal_value((unsigned char) p[1]);
++		low = hexadecimal_value((unsigned char) p[2]);
++		if (high < 0 || low < 0)
++			return false;
++
++		*byte = (unsigned char) ((high << 4) | low);
++		p += 3;
++	} else {
++		*byte = (unsigned char) *p;
++		if (!is_attribute_character(*byte))
++			return false;
++
++		p++;
++	}
++
++	if (*byte == 0)
++		return false;
++
++	*cursor = p;
++	return true;
++}
++
++// language can be empty
++static bool
++is_language(const char *start, const char *end)
++{
++	for (const char *p = start; p < end; p++) {
++		unsigned char c = (unsigned char) *p;
++
++		if (!(('A' <= c && c <= 'Z') || ('a' <= c && c <= 'z') ||
++		      ('0' <= c && c <= '9') || c == '-'))
++			return false;
++	}
++
++	return true;
++}
++
++static bool
++read_continuation_byte(const char **cursor, const char *end,
++		       unsigned char *byte, size_t *length)
++{
++	if (!read_extended_byte(cursor, end, byte) || (*byte & 0xc0) != 0x80)
++		return false;
++
++	(*length)++;
++	return true;
++}
++
++static bool
++validate_extended_utf8(const char *start, const char *end, size_t *length)
++{
++	const char *p = start;
++	size_t decoded_length = 0;
++
++	while (p < end) {
++		unsigned char first;
++		unsigned char second;
++		unsigned char third;
++		unsigned char fourth;
++
++		if (!read_extended_byte(&p, end, &first))
++			return false;
++		decoded_length++;
++
++		if (first <= 0x7f)
++			continue;
++
++		if (first >= 0xc2 && first <= 0xdf) {
++			if (!read_continuation_byte
++			    (&p, end, &second, &decoded_length))
++				return false;
++			continue;
++		}
++
++		if (first >= 0xe0 && first <= 0xef) {
++			if (!read_continuation_byte
++			    (&p, end, &second, &decoded_length)
++			    || !read_continuation_byte(&p, end, &third,
++						       &decoded_length))
++				return false;
++
++			if ((first == 0xe0 && second < 0xa0)
++			    || (first == 0xed && second > 0x9f))
++				return false;
++			continue;
++		}
++
++		if (first >= 0xf0 && first <= 0xf4) {
++			if (!read_continuation_byte
++			    (&p, end, &second, &decoded_length)
++			    || !read_continuation_byte(&p, end, &third,
++						       &decoded_length)
++			    || !read_continuation_byte(&p, end, &fourth,
++						       &decoded_length))
++				return false;
++
++			if ((first == 0xf0 && second < 0x90)
++			    || (first == 0xf4 && second > 0x8f))
++				return false;
++			continue;
++		}
++
++		return false;
++	}
++
++	*length = decoded_length;
++	return true;
++}
++
++bool
++http_decode_extended_parameter(char *dest, size_t size,
++			       const struct http_parameter *parameter)
++{
++	const char *charset_end;
++	const char *language_end;
++	const char *value_start;
++	const char *end;
++	const char *p;
++	size_t decoded_length;
++	size_t output = 0;
++
++	if (!dest || !size || !parameter || !parameter->value
++	    || parameter->quoted)
++		return false;
++
++	end = parameter->value + parameter->length;
++	charset_end = memchr(parameter->value, '\'', parameter->length);
++	if (!charset_end)
++		return false;
++
++	language_end =
++	    memchr(charset_end + 1, '\'', (size_t) (end - charset_end - 1));
++	if (!language_end)
++		return false;
++
++	if ((size_t) (charset_end - parameter->value) != 5 ||
++	    strncasecmp(parameter->value, "UTF-8", 5) != 0 ||
++	    !is_language(charset_end + 1, language_end))
++		return false;
++
++	value_start = language_end + 1;
++	if (!validate_extended_utf8(value_start, end, &decoded_length) ||
++	    decoded_length >= size)
++		return false;
++
++	for (p = value_start; p < end;) {
++		unsigned char byte;
++
++		if (!read_extended_byte(&p, end, &byte))
++			return false;
++		dest[output++] = (char) byte;
++	}
++	dest[output] = '\0';
++
++	return true;
++}
++
++static bool
++sanitize_filename(char *filename)
++{
++	static const char invalid[] = "/\\?%*:|<>";
++
++	char *end = filename + strlen(filename);
++
++	while (end > filename && (end[-1] == ' ' || end[-1] == '\t'))
++		*--end = '\0';
++
++	for (unsigned char *p = (unsigned char *)filename; *p; p++) {
++		if (*p < 0x20 || *p == 0x7f
++		    || strchr(invalid, (char) *p) != NULL)
++			*p = '_';
++	}
++
++	return *filename && strcmp(filename, ".") != 0
++	    && strcmp(filename, "..") != 0;
++}
++
++#define MAX_SUFFIX 16 /* max length including the dot */
++#ifdef NAME_MAX
++#define MAX_LOCAL_FILENAME ((size_t) NAME_MAX + 1)
++#else
++#define MAX_LOCAL_FILENAME ((size_t) 256)
++#endif
++
++static unsigned char
++ascii_fold(char c)
++{
++	return (unsigned char)(c + ('A' <= c && c <= 'Z' ? 'a' - 'A' : 0));
++}
++
++static bool
++is_plain_word(const char *p, size_t length)
++{
++	for (size_t i = 0; i < length; i++) {
++		unsigned char c = ascii_fold(p[i]);
++
++		if ((c < 'a' || 'z' < c) && (c < '0' || '9' < c))
++			return false;
++	}
++
++	return true;
++}
++
++/* Suffixes of the stream compressors formats, stored backwards for
++ * efficiency. */
++static const char compressor_suffixes[][5] = {
++	"z7", "rb", "2zb", "3zb", "zg", "zl", "4zl", "amzl",
++	"ozl", "zr", "zs", "zx", "z", "zz", "tsz",
++};
++
++/* Whether the name ends in one of the compressor suffixes above. */
++static bool
++ends_with_compressor(const char *name, size_t length)
++{
++	size_t s;
++
++	for (s = 0; s < sizeof compressor_suffixes
++		      / sizeof compressor_suffixes[0]; s++) {
++		const char *key = compressor_suffixes[s];
++		size_t i = length;
++
++		/* the name gives up its last character first and the key
++		 * its first, so the two meet in the middle */
++		while (*key != '\0' && i > 0
++		       && ascii_fold(name[i - 1]) == (unsigned char) *key) {
++			key++;
++			i--;
++		}
++		if (*key == '\0' && i > 0 && name[i - 1] == '.')
++			return true;
++	}
++
++	return false;
++}
++
++/* The tail of the name to keep, dot included, or 0 if there is none.
++ *
++ * A compressor suffix takes the word in front of it as well, because
++ * that is what names the file to whatever opens it.  Only a compressor
++ * is read that way: an ordinary suffix stands on its own, and taking
++ * the word in front of one only costs a little of the stem. */
++static size_t
++suffix_len(const char *name, size_t length)
++{
++	size_t dot = 0;
++	size_t previous = 0;
++	size_t last;
++
++	for (last = length; last > 0; last--)
++		if (name[last - 1] == '.') {
++			dot = last - 1;
++			break;
++		}
++
++	/* A leading dot is the whole name rather than an suffix, and
++	 * a tail over the budget is not one we can act on. */
++	if (dot == 0 || length - dot > MAX_SUFFIX)
++		return 0;
++
++	if (!ends_with_compressor(name, length))
++		return length - dot;
++
++	for (last = dot; last > 0; last--)
++		if (name[last - 1] == '.') {
++			previous = last - 1;
++			break;
++		}
++
++	if (previous > 0 && length - previous <= MAX_SUFFIX
++	    && dot - previous - 1 >= 1 && dot - previous - 1 <= 12
++	    && is_plain_word(name + previous + 1, dot - previous - 1))
++		return length - previous;
++
++	return length - dot;
++}
++
++/* Cut the name down to what fits in size bytes, keeping the suffix
++ * and never ending in the middle of a character. */
++static bool
++truncate_filename(char *filename, size_t size)
++{
++	size_t limit = size - 1;
++	size_t length = strlen(filename);
++	size_t suffix;
++	size_t keep;
++
++	if (length <= limit)
++		return true;
++
++	suffix = suffix_len(filename, length);
++	keep = limit > suffix ? limit - suffix : 0;
++
++	if (length > suffix) {
++		size_t start = length - suffix;	/* the suffix begins here */
++		size_t word = start;
++
++		while (word > 0 && filename[word - 1] != '.')
++			word--;
++
++		if (word > 0 && keep >= word)
++			keep = word - 1;
++	}
++
++	/* A byte with its top bits set is a continuation, so a cut that
++	 * lands on one is inside a character. */
++	while (keep > 0 && ((unsigned char) filename[keep] & 0xc0) == 0x80)
++		keep--;
++
++	if (keep == 0) {
++		/* None of the name survives.  What is left is the suffix
++		 * on its own, which is a hidden file with no stem. */
++		filename[0] = '\0';
++		return false;
++	}
++
++	memmove(filename + keep, filename + length - suffix, suffix);
++	filename[keep + suffix] = '\0';
++
++	return true;
++}
++
++bool
++http_content_disposition_filename(const char *header, char *filename,
++				  size_t size)
++{
++	struct http_parameter parameter;
++	size_t local = size < MAX_LOCAL_FILENAME ? size : MAX_LOCAL_FILENAME;
++
++	if (!filename || !size)
++		return false;
++
++	filename[0] = '\0';
++	if (!header)
++		return false;
++
++	if (http_find_parameter(header, "filename*", &parameter) &&
++	    http_decode_extended_parameter(filename, size, &parameter) &&
++	    sanitize_filename(filename) &&
++	    truncate_filename(filename, local))
++		return true;
++
++	filename[0] = '\0';
++	if (http_find_parameter(header, "filename", &parameter) &&
++	    http_copy_parameter(filename, size, &parameter) &&
++	    sanitize_filename(filename) &&
++	    truncate_filename(filename, local))
++		return true;
++
++	filename[0] = '\0';
++	return false;
++}
+--- /dev/null
++++ src/http_params.h
+@@ -0,0 +1,65 @@
++/*
++  Axel -- A lighter download accelerator for Linux and other Unices
++
++  Copyright 2026 SiYu Liu <2028566723@qq.com>
++
++  This program is free software; you can redistribute it and/or
++  modify it under the terms of the GNU General Public License
++  as published by the Free Software Foundation; either version 2
++  of the License, or (at your option) any later version.
++
++  In addition, as a special exception, the copyright holders give
++  permission to link the code of portions of this program with the
++  OpenSSL library under certain conditions as described in each
++  individual source file, and distribute linked combinations including
++  the two.
++
++  You must obey the GNU General Public License in all respects for all
++  of the code used other than OpenSSL. If you modify file(s) with this
++  exception, you may extend this exception to your version of the
++  file(s), but you are not obligated to do so. If you do not wish to do
++  so, delete this exception statement from your version. If you delete
++  this exception statement from all source files in the program, then
++  also delete it here.
++
++  This program is distributed in the hope that it will be useful,
++  but WITHOUT ANY WARRANTY; without even the implied warranty of
++  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++  GNU General Public License for more details.
++
++  You should have received a copy of the GNU General Public License
++  along with this program; if not, write to the Free Software
++  Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301,
++ USA.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++/* HTTP response header parameter parsing. */
++
++#ifndef AXEL_HTTP_PARAMS_H
++#define AXEL_HTTP_PARAMS_H
++
++#include <stdbool.h>
++#include <stddef.h>
++
++struct http_parameter
++{
++	const char *value;
++	size_t length;
++	bool quoted;
++};
++
++bool http_find_parameter(const char *header, const char *name,
++			 struct http_parameter *parameter);
++
++bool http_copy_parameter(char *dest, size_t size,
++			 const struct http_parameter *parameter);
++
++bool http_decode_extended_parameter(char *dest, size_t size,
++				    const struct http_parameter *parameter);
++
++bool http_content_disposition_filename(const char *header, char *filename,
++				       size_t size);
++
++#endif /* AXEL_HTTP_PARAMS_H */
+--- src/search.c.orig
++++ src/search.c
+@@ -132,7 +132,7 @@
+ 		 /* Num. of results: */ "m=%i&"
+ 		 /* Size (min/max):  */ "s1=%jd&s2=%jd",
+ 		 conn->file, results->conf->search_amount,
+-		 conn->size, conn->size);
++		 (intmax_t)conn->size, (intmax_t)conn->size);
+ 
+ 	conn_disconnect(conn);
+ 	memset(conn, 0, sizeof(conn_t));
+@@ -145,14 +145,19 @@
+ 		pthread_mutex_lock(&conn->lock);
+ 		int tmp = conn_setup(conn);
+ 		pthread_mutex_unlock(&conn->lock);
+-		if (!tmp || !conn_exec(conn))
++		if (!tmp || conn_exec(conn) <= 0)
+ 			goto done;
+ 	}
+ 
+ 	{
+ 		int j = 0;
+ 
+-		for (int i; (i = tcp_read(conn->tcp, s + j, size - j)) > 0;) {
++		for (bool complete = false; !complete;) {
++			ssize_t i = conn_read(conn, s + j, size - j, &complete);
++			if (i < 0) {
++				conn_disconnect(conn);
++				goto done;
++			}
+ 			j += i;
+ 			if (j + 10 >= size) {
+ 				size *= 2;
+--- /dev/null
++++ src/stfile.c
+@@ -0,0 +1,256 @@
++/*
++  Axel -- A lighter download accelerator for Linux and other Unices
++
++  Copyright 2001-2007 Wilmer van der Gaast
++  Copyright 2008      Philipp Hagemeister
++  Copyright 2016      Stephen Thirlwall
++  Copyright 2017-2026 Ismael Luceno
++
++  This program is free software; you can redistribute it and/or
++  modify it under the terms of the GNU General Public License
++  as published by the Free Software Foundation; either version 2
++  of the License, or (at your option) any later version.
++
++  In addition, as a special exception, the copyright holders give
++  permission to link the code of portions of this program with the
++  OpenSSL library under certain conditions as described in each
++  individual source file, and distribute linked combinations including
++  the two.
++
++  You must obey the GNU General Public License in all respects for all
++  of the code used other than OpenSSL. If you modify file(s) with this
++  exception, you may extend this exception to your version of the
++  file(s), but you are not obligated to do so. If you do not wish to do
++  so, delete this exception statement from your version. If you delete
++  this exception statement from all source files in the program, then
++  also delete it here.
++
++  This program is distributed in the hope that it will be useful,
++  but WITHOUT ANY WARRANTY; without even the implied warranty of
++  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++  GNU General Public License for more details.
++
++  You should have received a copy of the GNU General Public License
++  along with this program; if not, write to the Free Software
++  Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++/* The .st file that lets an interrupted download be resumed.
++ *
++ * It holds the number of connections, how many bytes are done in total, and
++ * the range each connection was working on, all in the machine's own
++ * representation.  A file older than the range fields is recognised by its
++ * length and still read; the ranges are recomputed for it. */
++
++#include "config.h"
++#include "axel.h"
++#include "assert.h"
++#include "stfile.h"
++
++static
++char *
++stfile_makename(const char *bname)
++{
++	const char suffix[] = ".st";
++	const size_t bname_len = strlen(bname);
++	char *buf = malloc(bname_len + sizeof(suffix));
++	if (!buf) {
++		perror("stfile_open");
++		abort();
++	}
++	memcpy(buf, bname, bname_len);
++	memcpy(buf + bname_len, suffix, sizeof(suffix));
++	return buf;
++}
++
++
++int
++stfile_unlink(const char *bname)
++{
++	char *stname = stfile_makename(bname);
++	int ret = unlink(stname);
++	free(stname);
++	return ret;
++}
++
++int
++stfile_access(const char *bname, int mode)
++{
++	char *stname = stfile_makename(bname);
++	int ret = access(stname, mode);
++	free(stname);
++	return ret;
++}
++
++
++static
++int
++stfile_open(const char *bname, int flags, mode_t mode)
++{
++	char *stname = stfile_makename(bname);
++	int fd = open(stname, flags, mode);
++	free(stname);
++	return fd;
++}
++
++
++/* Does the state just read describe the file the server just described?
++ *
++ * The state file names neither the URL nor the size it was written for, so a
++ * download whose output name collides with an unfinished, unrelated one will
++ * happily load the other's progress.  Nothing then adds up: the byte counts
++ * print as nonsense, every connection asks for a range past the end of the
++ * file, and none of it is ever going to finish.
++ *
++ * What can be checked is the shape.  The chunks axel_divide() lays down tile
++ * the file in order, and a connection stops at the end of its own chunk, so
++ * the offsets have to climb from zero to exactly the size the server gave.
++ * An old-format state file carries no chunk ends -- axel_divide() has just
++ * recomputed those from the current size -- and for one of those this only
++ * really checks the progress made within each chunk. */
++static
++bool
++state_fits_download(const axel_t *axel)
++{
++	off_t start = 0;
++
++	if (axel->bytes_done < 0 || axel->bytes_done > axel->size)
++		return false;
++
++	for (int i = 0; i < axel->conf->num_connections; i++) {
++		const conn_t *conn = &axel->conn[i];
++
++		if (conn->lastbyte > axel->size)
++			return false;
++		if (conn->currentbyte < start ||
++		    conn->currentbyte > conn->lastbyte)
++			return false;
++
++		start = conn->lastbyte;
++	}
++
++	return start == axel->size;
++}
++
++
++int
++stfile_load(axel_t *axel)
++{
++	int fd = stfile_open(axel->filename, O_RDONLY, 0);
++	if (fd == -1)
++		return 0;
++
++	/* What to go back to if the state turns out not to be ours */
++	uint16_t wanted_conns = axel->conf->num_connections;
++	uint16_t nconns;
++	int old_format = 0;
++	off_t stsize = lseek(fd, 0, SEEK_END);
++	lseek(fd, 0, SEEK_SET);
++
++	ssize_t nread = read(fd, &nconns, sizeof(nconns));
++	if (nread != sizeof(nconns)) {
++		printf(_("%s.st: Error, truncated state file\n"),
++		       axel->filename);
++		close(fd);
++		return -1;
++	}
++
++	if (nconns < 1) {
++		fprintf(stderr,
++			_("Bogus number of connections stored in state file\n"));
++		close(fd);
++		return -1;
++	}
++
++	if (stsize < (off_t)(sizeof(nconns) +
++			     sizeof(axel->bytes_done) +
++			     2 * nconns *
++			     sizeof(axel->conn[0].currentbyte))) {
++		/* FIXME this might be wrong, the file may have been
++		 * truncated, we need another way to check. */
++#ifndef NDEBUG
++		printf(_("State file has old format.\n"));
++#endif
++		old_format = 1;
++	}
++
++	if (!axel_conn_resize(axel, nconns)) {
++		close(fd);
++		return -1;
++	}
++
++	if (old_format)
++		axel_divide(axel);
++
++	nread = read(fd, &axel->bytes_done, sizeof(axel->bytes_done));
++	assert(nread == sizeof(axel->bytes_done));
++	for (int i = 0; i < axel->conf->num_connections; i++) {
++		nread = read(fd, &axel->conn[i].currentbyte,
++			     sizeof(axel->conn[i].currentbyte));
++		assert(nread == sizeof(axel->conn[i].currentbyte));
++		if (!old_format) {
++			nread = read(fd, &axel->conn[i].lastbyte,
++				     sizeof(axel->conn[i].lastbyte));
++			assert(nread == sizeof(axel->conn[i].lastbyte));
++		}
++	}
++
++	close(fd);
++
++	if (!state_fits_download(axel)) {
++		axel_message(axel, _("State file %s.st belongs to another "
++				     "download, ignoring it."), axel->filename);
++		axel->bytes_done = 0;
++		return axel_conn_resize(axel, wanted_conns) ? 0 : -1;
++	}
++
++	axel_message(axel,
++		     _("State file found: %jd bytes downloaded, %jd to go."),
++		     (intmax_t)axel->bytes_done,
++		     (intmax_t)(axel->size - axel->bytes_done));
++
++	return 1;
++}
++
++
++/**
++ * Save the state of the current download.
++ */
++void
++stfile_save(axel_t *axel)
++{
++	/* No use for such a file if the server doesn't support
++	   resuming anyway.. */
++	if (!axel->conn[0].supported)
++		return;
++
++	int fd;
++	fd = stfile_open(axel->filename, O_CREAT | O_TRUNC | O_WRONLY, 0666);
++	if (fd == -1) {
++		return;		/* Not 100% fatal.. */
++	}
++
++	ssize_t nwrite;
++	(void)nwrite; /* workaround unused variable warning */
++	nwrite =
++	    write(fd, &axel->conf->num_connections,
++		  sizeof(axel->conf->num_connections));
++	assert(nwrite == sizeof(axel->conf->num_connections));
++
++	nwrite = write(fd, &axel->bytes_done, sizeof(axel->bytes_done));
++	assert(nwrite == sizeof(axel->bytes_done));
++
++	for (int i = 0; i < axel->conf->num_connections; i++) {
++		nwrite =
++		    write(fd, &axel->conn[i].currentbyte,
++			  sizeof(axel->conn[i].currentbyte));
++		assert(nwrite == sizeof(axel->conn[i].currentbyte));
++		nwrite =
++		    write(fd, &axel->conn[i].lastbyte,
++			  sizeof(axel->conn[i].lastbyte));
++		assert(nwrite == sizeof(axel->conn[i].lastbyte));
++	}
++	close(fd);
++}
+--- /dev/null
++++ src/stfile.h
+@@ -0,0 +1,60 @@
++/*
++  Axel -- A lighter download accelerator for Linux and other Unices
++
++  Copyright 2001-2007 Wilmer van der Gaast
++  Copyright 2008      Philipp Hagemeister
++  Copyright 2016      Stephen Thirlwall
++  Copyright 2017-2026 Ismael Luceno
++
++  This program is free software; you can redistribute it and/or
++  modify it under the terms of the GNU General Public License
++  as published by the Free Software Foundation; either version 2
++  of the License, or (at your option) any later version.
++
++  In addition, as a special exception, the copyright holders give
++  permission to link the code of portions of this program with the
++  OpenSSL library under certain conditions as described in each
++  individual source file, and distribute linked combinations including
++  the two.
++
++  You must obey the GNU General Public License in all respects for all
++  of the code used other than OpenSSL. If you modify file(s) with this
++  exception, you may extend this exception to your version of the
++  file(s), but you are not obligated to do so. If you do not wish to do
++  so, delete this exception statement from your version. If you delete
++  this exception statement from all source files in the program, then
++  also delete it here.
++
++  This program is distributed in the hope that it will be useful,
++  but WITHOUT ANY WARRANTY; without even the implied warranty of
++  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++  GNU General Public License for more details.
++
++  You should have received a copy of the GNU General Public License
++  along with this program; if not, write to the Free Software
++  Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++/* The .st file that lets an interrupted download be resumed */
++
++#ifndef AXEL_STFILE_H
++#define AXEL_STFILE_H
++
++/* All of these name the state file after the download it belongs to, the
++ * way the rest of the program refers to it: by the output filename, with
++ * the .st left off. */
++
++int stfile_access(const char *bname, int mode);
++int stfile_unlink(const char *bname);
++
++/* Read back the progress of an earlier run of this download.
++ *
++ * Returns 1 if there was a state file and axel now holds what it said, 0 if
++ * there was nothing to resume from, and -1 if the download cannot go ahead. */
++int stfile_load(axel_t *axel);
++
++void stfile_save(axel_t *axel);
++
++#endif				/* AXEL_STFILE_H */
+--- src/tcp.c.orig
++++ src/tcp.c
+@@ -195,6 +195,17 @@
+ 	return 1;
+ }
+ 
++bool
++tcp_pending(tcp_t *tcp)
++{
++#ifdef HAVE_SSL
++	return tcp->ssl && SSL_pending(tcp->ssl) > 0;
++#else
++	(void)tcp;
++	return false;
++#endif
++}
++
+ ssize_t
+ tcp_read(tcp_t *tcp, void *buffer, int size)
+ {
+--- src/tcp.h.orig
++++ src/tcp.h
+@@ -66,6 +66,7 @@
+ 		char *local_if, unsigned io_timeout);
+ void tcp_close(tcp_t *tcp);
+ 
++bool tcp_pending(tcp_t *tcp);
+ ssize_t tcp_read(tcp_t *tcp, void *buffer, int size);
+ ssize_t tcp_write(tcp_t *tcp, void *buffer, int size);
+ 
+--- src/text.c.orig
++++ src/text.c
+@@ -65,6 +65,7 @@
+ int run = 1;
+ 
+ #define MAX_REDIR_OPT	256
++#define LOCATION_TRUSTED_OPT	257
+ 
+ #ifdef NOGETOPTLONG
+ #define getopt_long(a, b, c, d, e) getopt(a, b, c)
+@@ -74,6 +75,7 @@
+ 	{"max-speed",       1,      NULL, 's'},
+ 	{"num-connections", 1,      NULL, 'n'},
+ 	{"max-redirect",    1,      NULL, MAX_REDIR_OPT},
++	{"location-trusted",0,      NULL, LOCATION_TRUSTED_OPT},
+ 	{"output",          1,      NULL, 'o'},
+ 	{"search",          2,      NULL, 'S'},
+ 	{"ipv4",            0,      NULL, '4'},
+@@ -104,35 +106,136 @@
+ 	return min(100, (100 * cur + total / 2) / total);
+ }
+ 
++/**
++ * Act on one option read from the command line.
++ *
++ * Takes what the option may have to say about the output file name, whether
++ * a search was asked for, and how many times -v was given, on top of conf.
++ *
++ * Returns -1 to carry on reading the command line, or the status to exit
++ * with when the option asked for nothing more than a message.
++ */
++static
+ int
+-main(int argc, char *argv[])
+-{
+-	char fn[MAX_STRING];
+-	int do_search = 0;
+-	search_t *search;
+-	conf_t conf[1];
+-	axel_t *axel;
+-	int j, ret = 1;
+-	char *s;
+-
+-	fn[0] = 0;
+-
+-/* Set up internationalization (i18n) */
+-#ifdef ENABLE_NLS
+-	setlocale(LC_ALL, "");
+-	bindtextdomain(PACKAGE, LOCALEDIR);
+-	textdomain(PACKAGE);
+-#endif
+-	if (axel_rnd_init() == -1)
++parse_option(int option, conf_t *conf, char fn[MAX_STRING], int *do_search,
++	     int *verbose)
++{
++	switch (option) {
++	case 'U':
++		conf_hdr_make(conf->add_header[HDR_USER_AGENT],
++			      "User-Agent", optarg);
++		break;
++	case 'H':
++		if(!(conf->add_header_count<MAX_ADD_HEADERS)) {
++			fprintf(stderr,
++				_("Too many custom headers (-H)! Currently only %u custom headers can be appended.\n"), MAX_ADD_HEADERS-HDR_count_init);
++			return 1;
++		}
++		strlcpy(conf->add_header[conf->add_header_count++], optarg,
++			sizeof(conf->add_header[0]));
++		break;
++	case 's':
++		if (!sscanf(optarg, "%llu", &conf->max_speed)) {
++			print_help();
++			return 1;
++		}
++		break;
++	case 'n':
++		if (!sscanf(optarg, "%hu", &conf->num_connections)) {
++			print_help();
++			return 1;
++		}
++		break;
++	case MAX_REDIR_OPT:
++		if (!sscanf(optarg, "%i", &conf->max_redirect)) {
++			print_help();
++			return 1;
++		}
++		break;
++	case LOCATION_TRUSTED_OPT:
++		conf->location_trusted = 1;
++		break;
++	case 'o':
++		strlcpy(fn, optarg, MAX_STRING);
++		break;
++	case 'S':
++		*do_search = 1;
++		if (optarg) {
++			if (!sscanf(optarg, "%i", &conf->search_top)) {
++				print_help();
++				return 1;
++			}
++		}
++		break;
++	case '6':
++		conf->ai_family = AF_INET6;
++		break;
++	case '4':
++		conf->ai_family = AF_INET;
++		break;
++	case 'a':
++		conf->progress_style = AXEL_PROGRESS_STYLE_ALTERNATIVE;
++		break;
++	case 'p':
++		conf->progress_style = AXEL_PROGRESS_STYLE_PERCENTAGE;
++		break;
++	case 'k':
++		conf->insecure = 1;
++		break;
++	case 'c':
++		conf->no_clobber = 1;
++		break;
++	case 'N':
++		*conf->http_proxy = 0;
++		break;
++	case 'h':
++		print_help();
++		return 0;
++	case 'v':
++		if (*verbose == -1)
++			*verbose = 1;
++		else
++			(*verbose)++;
++		break;
++	case 'V':
++		print_version_info();
++		return 0;
++	case 'q':
++		close(1);
++		conf->verbose = -1;
++		if (open("/dev/null", O_WRONLY) != 1) {
++			fprintf(stderr,
++				_("Can't redirect stdout to /dev/null.\n"));
++			return 1;
++		}
++		break;
++	case 'T':
++		conf->io_timeout = strtoul(optarg, NULL, 0);
++		break;
++	default:
++		print_help();
+ 		return 1;
+-
+-	if (!conf_init(conf)) {
+-		return 1;
+-	}
++	}
++
++	return -1;
++}
++
++/**
++ * Read the command line into conf, the output file name into fn, and whether
++ * a search was asked for into do_search.
++ *
++ * Returns -1 to carry on with the download, or the status to exit with when
++ * the command line asked for nothing more than a message.
++ */
++static
++int
++parse_options(int argc, char *argv[], conf_t *conf, char fn[MAX_STRING],
++	      int *do_search)
++{
++	int verbose = -1;
+ 
+ 	opterr = 0;
+ 
+-	j = -1;
+ 	while (1) {
+ 		int option = getopt_long(argc, argv,
+ 					 "s:n:o:S::46NqvhVapkcH:U:T:",
+@@ -140,245 +243,148 @@
+ 		if (option == -1)
+ 			break;
+ 
+-		switch (option) {
+-		case 'U':
+-			conf_hdr_make(conf->add_header[HDR_USER_AGENT],
+-				      "User-Agent", optarg);
+-			break;
+-		case 'H':
+-			if(!(conf->add_header_count<MAX_ADD_HEADERS)) {
+-				fprintf(stderr,
+-					_("Too many custom headers (-H)! Currently only %u custom headers can be appended.\n"), MAX_ADD_HEADERS-HDR_count_init);
+-				goto free_conf;
+-			}
+-			strlcpy(conf->add_header[conf->add_header_count++], optarg,
+-				sizeof(conf->add_header[0]));
+-			break;
+-		case 's':
+-			if (!sscanf(optarg, "%llu", &conf->max_speed)) {
+-				print_help();
+-				goto free_conf;
+-			}
+-			break;
+-		case 'n':
+-			if (!sscanf(optarg, "%hu", &conf->num_connections)) {
+-				print_help();
+-				goto free_conf;
+-			}
+-			break;
+-		case MAX_REDIR_OPT:
+-			if (!sscanf(optarg, "%i", &conf->max_redirect)) {
+-				print_help();
+-				return 1;
+-			}
+-			break;
+-		case 'o':
+-			strlcpy(fn, optarg, sizeof(fn));
+-			break;
+-		case 'S':
+-			do_search = 1;
+-			if (optarg) {
+-				if (!sscanf(optarg, "%i", &conf->search_top)) {
+-					print_help();
+-					goto free_conf;
+-				}
+-			}
+-			break;
+-		case '6':
+-			conf->ai_family = AF_INET6;
+-			break;
+-		case '4':
+-			conf->ai_family = AF_INET;
+-			break;
+-		case 'a':
+-			conf->progress_style = AXEL_PROGRESS_STYLE_ALTERNATIVE;
+-			break;
+-		case 'p':
+-			conf->progress_style = AXEL_PROGRESS_STYLE_PERCENTAGE;
+-			break;
+-		case 'k':
+-			conf->insecure = 1;
+-			break;
+-		case 'c':
+-			conf->no_clobber = 1;
+-			break;
+-		case 'N':
+-			*conf->http_proxy = 0;
+-			break;
+-		case 'h':
+-			print_help();
+-			ret = 0;
+-			goto free_conf;
+-		case 'v':
+-			if (j == -1)
+-				j = 1;
+-			else
+-				j++;
+-			break;
+-		case 'V':
+-			print_version_info();
+-			ret = 0;
+-			goto free_conf;
+-		case 'q':
+-			close(1);
+-			conf->verbose = -1;
+-			if (open("/dev/null", O_WRONLY) != 1) {
+-				fprintf(stderr,
+-					_("Can't redirect stdout to /dev/null.\n"));
+-				goto free_conf;
+-			}
+-			break;
+-		case 'T':
+-			conf->io_timeout = strtoul(optarg, NULL, 0);
+-			break;
+-		default:
+-			print_help();
+-			goto free_conf;
+-		}
++		int ret = parse_option(option, conf, fn, do_search, &verbose);
++		if (ret != -1)
++			return ret;
+ 	}
+ 
+ 	/* disable alternate outputs and verbosity when quiet is specified */
+-	if (conf->verbose < 0) {
++	if (conf->verbose < 0)
+ 		conf->progress_style = AXEL_PROGRESS_STYLE_CLASSIC;
+-	} else if (j > -1)
+-		conf->verbose = j;
+-
+-	if (conf->num_connections < 1) {
+-		print_help();
+-		goto free_conf;
+-	}
+-
+-	if (conf->max_redirect < 0) {
++	else if (verbose > -1)
++		conf->verbose = verbose;
++
++	if (conf->num_connections < 1 || conf->max_redirect < 0 ||
++	    argc - optind == 0) {
+ 		print_help();
+ 		return 1;
+ 	}
+-#ifdef HAVE_SSL
+-	ssl_init(conf);
+-#endif				/* HAVE_SSL */
+-
+-	if (argc - optind == 0) {
+-		print_help();
+-		goto free_conf;
+-	} else if (strcmp(argv[optind], "-") == 0) {
+-		s = malloc(MAX_STRING);
+-		if (!s)
+-			goto free_conf;
+-
+-		if (scanf("%1024[^\n]s", s) != 1) {
+-			fprintf(stderr,
+-				_("Error when trying to read URL (Too long?).\n"));
+-			free(s);
+-			goto free_conf;
+-		}
+-	} else {
++
++	return -1;
++}
++
++/**
++ * Return the URL to download: the first operand, or, when that is "-", a
++ * line read from standard input.
++ *
++ * The result is argv[optind] itself unless it had to be read, so the caller
++ * frees it only when it is not.  Returns NULL after reporting why.
++ */
++static
++char *
++get_url(char *argv[])
++{
++	char *s;
++
++	if (strcmp(argv[optind], "-") != 0) {
+ 		s = argv[optind];
+ 		if (strlen(s) > MAX_STRING) {
+ 			fprintf(stderr,
+ 				_("Can't handle URLs of length over %zu\n"),
+ 				MAX_STRING);
+-			goto free_conf;
+-		}
+-	}
+-
+-	if (conf->progress_style != AXEL_PROGRESS_STYLE_PERCENTAGE)
+-		printf(_("Initializing download: %s\n"), s);
+-
+-	if (do_search) {
+-		search = calloc(conf->search_amount + 1, sizeof(search_t));
+-		if (!search)
+-			goto free_conf;
+-
+-		search[0].conf = conf;
+-		if (conf->verbose)
+-			printf(_("Doing search...\n"));
+-		int i = search_makelist(search, s);
+-		if (i < 0) {
+-			fprintf(stderr, _("File not found\n"));
+-			goto free_conf;
+-		}
+-		if (conf->verbose)
+-			printf(_("Testing speeds, this can take a while...\n"));
+-		j = search_getspeeds(search, i);
+-		if (j < 0) {
+-			fprintf(stderr, _("Speed testing failed\n"));
+-			return 1;
+-		}
+-
+-		search_sortlist(search, i);
+-		if (conf->verbose) {
+-			printf(_("%i usable servers found, will use these URLs:\n"),
+-			       j);
+-			j = min(j, conf->search_top);
+-			printf("%-60s %15s\n", "URL", _("Speed"));
+-			for (i = 0; i < j; i++)
+-				printf("%-70.70s %5jd\n", search[i].url,
+-				       search[i].speed);
+-			printf("\n");
+-		}
+-		axel = axel_new(conf, j, search);
+-		free(search);
+-		if (!axel || axel->ready == -1) {
+-			print_messages(axel);
+-			goto close_axel;
+-		}
+-	} else {
++			return NULL;
++		}
++		return s;
++	}
++
++	s = malloc(MAX_STRING);
++	if (!s)
++		return NULL;
++
++	if (scanf("%1024[^\n]s", s) != 1) {
++		fprintf(stderr,
++			_("Error when trying to read URL (Too long?).\n"));
++		free(s);
++		return NULL;
++	}
++
++	return s;
++}
++
++/**
++ * Build the download, either from the mirrors a search turns up for s, or
++ * from the URLs given on the command line.
++ *
++ * Returns NULL after reporting why; print_messages() and axel_close() both
++ * ignore a NULL axel, so the caller has nothing else to undo.
++ */
++static
++axel_t *
++axel_setup(conf_t *conf, int do_search, char *s, int argc, char *argv[])
++{
++	search_t *search;
++	axel_t *axel;
++	int i, j;
++
++	if (!do_search) {
+ 		search = calloc(argc - optind, sizeof(search_t));
+ 		if (!search)
+-			goto free_conf;
+-
+-		for (int i = 0; i < argc - optind; i++) {
++			return NULL;
++
++		for (i = 0; i < argc - optind; i++) {
+ 			strlcpy(search[i].url, argv[optind + i],
+ 				sizeof(search[i].url));
+ 			// FIXME check url here
+ 		}
+ 		axel = axel_new(conf, argc - optind, search);
+ 		free(search);
+-		if (!axel || axel->ready == -1) {
+-			print_messages(axel);
+-			goto close_axel;
+-		}
+-	}
+-	print_messages(axel);
+-	if (s != argv[optind]) {
+-		free(s);
+-	}
+-
+-	/* Check if a file name has been specified */
+-	if (*fn) {
+-		struct stat buf;
+-
+-		if (stat(fn, &buf) == 0) {
+-			if (S_ISDIR(buf.st_mode)) {
+-				size_t fnlen = strlen(fn);
+-				size_t axelfnlen = strlen(axel->filename);
+-
+-				if (fnlen + 1 + axelfnlen + 1 > MAX_STRING) {
+-					fprintf(stderr, _("Filename too long!\n"));
+-					goto close_axel;
+-				}
+-
+-				fn[fnlen] = '/';
+-				memcpy(fn + fnlen + 1, axel->filename,
+-				       axelfnlen);
+-				fn[fnlen + 1 + axelfnlen] = '\0';
+-			}
+-		}
+-		char statefn[MAX_STRING + 3];
+-		snprintf(statefn, sizeof(statefn), "%s.st", fn);
+-		if (access(fn, F_OK) == 0 && access(statefn, F_OK) != 0) {
+-			fprintf(stderr, _("No state file, cannot resume!\n"));
+-			goto close_axel;
+-		}
+-		if (access(statefn, F_OK) == 0 && access(fn, F_OK) != 0) {
+-			printf(_("State file found, but no downloaded data. Starting from scratch.\n"));
+-			unlink(statefn);
+-		}
+-		strlcpy(axel->filename, fn, sizeof(axel->filename));
+-	} else {
++		return axel;
++	}
++
++	search = calloc(conf->search_amount + 1, sizeof(search_t));
++	if (!search)
++		return NULL;
++
++	search[0].conf = conf;
++	if (conf->verbose)
++		printf(_("Doing search...\n"));
++	i = search_makelist(search, s);
++	if (i < 0) {
++		fprintf(stderr, _("File not found\n"));
++		free(search);
++		return NULL;
++	}
++	if (conf->verbose)
++		printf(_("Testing speeds, this can take a while...\n"));
++	j = search_getspeeds(search, i);
++	if (j < 0) {
++		fprintf(stderr, _("Speed testing failed\n"));
++		free(search);
++		return NULL;
++	}
++
++	search_sortlist(search, i);
++	if (conf->verbose) {
++		printf(_("%i usable servers found, will use these URLs:\n"), j);
++		j = min(j, conf->search_top);
++		printf("%-60s %15s\n", "URL", _("Speed"));
++		for (i = 0; i < j; i++)
++			printf("%-70.70s %5jd\n", search[i].url,
++			       (intmax_t)search[i].speed);
++		printf("\n");
++	}
++	axel = axel_new(conf, j, search);
++	free(search);
++	return axel;
++}
++
++/**
++ * Point the download at the name the user asked for, or, with no -o, at the
++ * first free name beside the one the URL suggests.
++ *
++ * Returns -1 after reporting why the name cannot be used.
++ */
++static
++int
++set_filename(axel_t *axel, char fn[MAX_STRING])
++{
++	char statefn[MAX_STRING + 3];
++
++	if (!*fn) {
+ 		/* Local file existence check */
+-		s = axel->filename + strlen(axel->filename);
++		char *s = axel->filename + strlen(axel->filename);
++
+ 		for (int i = 0; 1; i++) {
+-			char statefn[MAX_STRING + 3];
+ 			snprintf(statefn, sizeof(statefn), "%s.st",
+ 				 axel->filename);
+ 
+@@ -386,36 +392,54 @@
+ 			int st_exists = !access(statefn, F_OK);
+ 			if (f_exists) {
+ 				if (axel->conn[0].supported && st_exists)
+-						break;
++					break;
+ 			} else if (!st_exists)
+ 				break;
+ 			snprintf(s, axel->filename + sizeof(axel->filename) - s,
+ 				 ".%i", i);
+ 		}
+-	}
+-
+-	if (!axel_open(axel)) {
+-		print_messages(axel);
+-		goto close_axel;
+-	}
+-	print_messages(axel);
+-	axel_start(axel);
+-	print_messages(axel);
+-
+-	if (conf->progress_style == AXEL_PROGRESS_STYLE_ALTERNATIVE
+-	    || conf->progress_style == AXEL_PROGRESS_STYLE_PERCENTAGE) {
+-		putchar('\n');
+-	} else if (axel->bytes_done > 0) {	/* Print first dots if resuming */
+-		putchar('\n');
+-		print_commas(axel->bytes_done);
+-		fflush(stdout);
+-
+-	}
+-	axel->start_byte = axel->bytes_done;
+-
+-	/* Install save_state signal handler for resuming support */
+-	signal(SIGINT, stop);
+-	signal(SIGTERM, stop);
++		return 0;
++	}
++
++	struct stat buf;
++
++	if (stat(fn, &buf) == 0 && S_ISDIR(buf.st_mode)) {
++		size_t fnlen = strlen(fn);
++		size_t axelfnlen = strlen(axel->filename);
++
++		if (fnlen + 1 + axelfnlen + 1 > MAX_STRING) {
++			fprintf(stderr, _("Filename too long!\n"));
++			return -1;
++		}
++
++		fn[fnlen] = '/';
++		memcpy(fn + fnlen + 1, axel->filename, axelfnlen);
++		fn[fnlen + 1 + axelfnlen] = '\0';
++	}
++
++	snprintf(statefn, sizeof(statefn), "%s.st", fn);
++	if (access(fn, F_OK) == 0 && access(statefn, F_OK) != 0) {
++		fprintf(stderr, _("No state file, cannot resume!\n"));
++		return -1;
++	}
++	if (access(statefn, F_OK) == 0 && access(fn, F_OK) != 0) {
++		printf(_("State file found, but no downloaded data. Starting from scratch.\n"));
++		unlink(statefn);
++	}
++	strlcpy(axel->filename, fn, sizeof(axel->filename));
++
++	return 0;
++}
++
++/**
++ * Run the transfer to its end, drawing it in whichever style was asked for,
++ * and stopping early if a signal told us to.
++ */
++static
++void
++download(axel_t *axel)
++{
++	const conf_t *conf = axel->conf;
+ 
+ 	while (!axel->ready && run) {
+ 		off_t prev;
+@@ -453,6 +477,95 @@
+ 		}
+ 		fflush(stdout);
+ 	}
++}
++
++int
++main(int argc, char *argv[])
++{
++	char fn[MAX_STRING];
++	int do_search = 0;
++	conf_t conf[1];
++	axel_t *axel = NULL;
++	int ret;
++	char *s;
++
++	fn[0] = 0;
++
++/* Set up internationalization (i18n) */
++#ifdef ENABLE_NLS
++	setlocale(LC_ALL, "");
++	bindtextdomain(PACKAGE, LOCALEDIR);
++	textdomain(PACKAGE);
++#endif
++#ifdef SIGPIPE
++	/* Writing to a connection that the peer has already closed (e.g.
++	 * after the machine wakes up from sleep and the server has dropped
++	 * the connections) raises SIGPIPE, whose default action silently
++	 * kills the process. Ignore it and rely on the write(2)/SSL error
++	 * paths instead, like wget, curl and aria2 do. */
++	signal(SIGPIPE, SIG_IGN);
++#endif
++
++	if (axel_rnd_init() == -1)
++		return 1;
++
++	if (!conf_init(conf)) {
++		return 1;
++	}
++
++	/* Anything but -1 is a command line that asked for nothing more than
++	   a message, and that message has been printed already. */
++	ret = parse_options(argc, argv, conf, fn, &do_search);
++	if (ret != -1)
++		goto free_conf;
++
++	ret = 1;
++#ifdef HAVE_SSL
++	ssl_init(conf);
++#endif				/* HAVE_SSL */
++
++	s = get_url(argv);
++	if (!s)
++		goto free_conf;
++
++	if (conf->progress_style != AXEL_PROGRESS_STYLE_PERCENTAGE)
++		printf(_("Initializing download: %s\n"), s);
++
++	axel = axel_setup(conf, do_search, s, argc, argv);
++	if (s != argv[optind])
++		free(s);
++
++	print_messages(axel);
++	if (!axel || axel->ready == -1)
++		goto close_axel;
++
++	if (set_filename(axel, fn) == -1)
++		goto close_axel;
++
++	if (!axel_open(axel)) {
++		print_messages(axel);
++		goto close_axel;
++	}
++	print_messages(axel);
++	axel_start(axel);
++	print_messages(axel);
++
++	if (conf->progress_style == AXEL_PROGRESS_STYLE_ALTERNATIVE
++	    || conf->progress_style == AXEL_PROGRESS_STYLE_PERCENTAGE) {
++		putchar('\n');
++	} else if (axel->bytes_done > 0) {	/* Print first dots if resuming */
++		putchar('\n');
++		print_commas(axel->bytes_done);
++		fflush(stdout);
++
++	}
++	axel->start_byte = axel->bytes_done;
++
++	/* Install save_state signal handler for resuming support */
++	signal(SIGINT, stop);
++	signal(SIGTERM, stop);
++
++	download(axel);
+ 
+ 	char hsize[MAX_STRING / 2], htime[MAX_STRING / 2];
+ 	time_human(htime, sizeof(htime), axel_gettime() - axel->start_time);
+@@ -461,7 +574,7 @@
+ 	printf(_("\nDownloaded %s in %s. (%.2f KB/s)\n"), hsize, htime,
+ 	       (double)axel->bytes_per_second / 1024);
+ 
+-	ret = axel->ready ? 0 : 2;
++	ret = axel->ready == 1 ? 0 : 2;
+ 
+  close_axel:
+ 	axel_close(axel);
+@@ -714,6 +827,7 @@
+ 		 "--max-speed=x\t\t-s x\tSpecify maximum speed (bytes per second)\n"
+ 		 "--num-connections=x\t-n x\tSpecify maximum number of connections\n"
+ 		 "--max-redirect=x\t\tSpecify maximum number of redirections\n"
++		 "--location-trusted\t\tKeep sending credential headers after a redirect\n"
+ 		 "--output=f\t\t-o f\tSpecify local output file\n"
+ 		 "--search[=n]\t\t-S[n]\tSearch for mirrors and download from n servers\n"
+ 		 "--ipv4\t\t\t-4\tUse the IPv4 protocol\n"
+--- doc/axel.txt.orig
++++ doc/axel.txt
+@@ -32,6 +32,9 @@
+ 
+  --max-redirect=x  Specify an alternative number of redirections to follow when connecting to the
+                    server (default is 20).
++
++ --location-trusted  Keep sending credential headers after a redirect.
++                     Use only with trusted redirect destinations.
+ 
+  --output=x, -o x  Downloaded data will be put in a local file with the same name, unless you specify
+                    a different name using this option. You can specify a directory as well, the program
+--- doc/axel.1.orig
++++ doc/axel.1
+@@ -45,6 +45,11 @@
+ \fB--max-redirect\fP=x
+ Specify an alternative number of redirections to follow when connecting to the
+ server (default is 20).
++.TP
++.B
++\fB--location-trusted\fP
++Keep sending credential headers after a redirect.
++Use only with trusted redirect destinations.
+ .TP
+ .B
+ \fB--output\fP=x, \fB-o\fP x
+--- /dev/null
++++ test/http-download.py
+@@ -0,0 +1,187 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++"""Run with make check-http or python3 test/http-download.py ./axel."""
++
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++import os
++from pathlib import Path
++import re
++import subprocess
++import sys
++from tempfile import TemporaryDirectory
++from threading import Event, Thread
++from time import sleep
++
++
++PAYLOAD = bytes(range(256)) * 1200
++LARGE_HEADER = "v" * 900
++BAD_BODIES = {
++    "/short-chunk": b"b\r\nshort",
++    "/invalid-size": b"0x1\r\na\r\n0\r\n\r\n",
++    "/overflowing-size": b"F" * 40 + b"\r\n",
++    "/oversized-chunk-line": b"1;" + b"a" * 8192 + b"\r\n",
++    "/missing-delimiter": b"1\r\nax\r\n0\r\n\r\n",
++    "/truncated-trailer": b"0\r\nTrailer: incomplete\r\n",
++    "/invalid-trailer": b"0\r\nNo-colon\r\n\r\n",
++}
++
++
++class Handler(BaseHTTPRequestHandler):
++    protocol_version = "HTTP/1.1"
++
++    def log_message(self, *_args):
++        pass
++
++    def do_GET(self):
++        try:
++            self.send_download()
++        except (BrokenPipeError, ConnectionResetError):
++            # Axel's size probe closes the connection after reading headers.
++            pass
++
++    def send_download(self):
++        path = self.path
++        probe_or_range = "Range" in self.headers
++        if path in ("/ranged", "/chunked-range"):
++            self.send_range(chunked=path == "/chunked-range")
++            return
++
++        if path in ("/fragmented", "/too-many-interim"):
++            count = 9 if path == "/too-many-interim" else 1
++            for _index in range(count):
++                self.wfile.write(b"HTTP/1.1 103 Early Hints\r\nLink: </example>\r\n\r\n")
++
++        if path == "/no-content":
++            self.send_response(204)
++            self.end_headers()
++            self.server.finished.wait(10)
++            return
++
++        self.send_response(200)
++        if path == "/long-request":
++            assert all(self.headers[f"X-Large-{i}"] == LARGE_HEADER for i in range(4))
++        if (path in ("/fixed", "/fixed-short", "/long-request") or
++                (probe_or_range and path in ("/changed-framing", "/bad-after-probe"))):
++            self.send_header("Content-Length", str(len(PAYLOAD)))
++            self.end_headers()
++            data = PAYLOAD[:11] if path == "/fixed-short" else PAYLOAD
++            self.wfile.write(data)
++            return
++
++        if self.request_version == "HTTP/1.0":
++            # Reproduce GitHub's short, close-delimited HTTP/1.0 response.
++            self.end_headers()
++            self.wfile.write(PAYLOAD[:16384])
++            return
++
++        self.send_header("Transfer-Encoding", "Chunked")
++        if path == "/chunked-with-length":
++            self.send_header("Content-Length", "11")
++        if path in ("/duplicate-encoding", "/bad-after-probe"):
++            self.send_header("Transfer-Encoding", "chunked")
++        if path == "/oversized-headers":
++            self.send_header("X-Oversized", "a" * 65536)
++        self.end_headers()
++
++        if path in BAD_BODIES:
++            self.wfile.write(BAD_BODIES[path])
++            return
++
++        terminate = path not in ("/missing-last-chunk", "/changed-framing")
++        fragmented = path == "/fragmented" and not probe_or_range
++        self.write_chunks(PAYLOAD, terminate=terminate, fragmented=fragmented)
++        if terminate and not probe_or_range:
++            # Axel must finish at the end of the framing while the socket is open.
++            self.server.finished.wait(10)
++
++    def send_range(self, *, chunked):
++        match = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers["Range"])
++        start = int(match[1])
++        end = int(match[2]) + 1 if match[2] else len(PAYLOAD)
++        self.send_response(206)
++        self.send_header("Content-Range", f"bytes {start}-{end - 1}/{len(PAYLOAD)}")
++        if chunked:
++            self.send_header("Transfer-Encoding", "chunked")
++        else:
++            self.send_header("Content-Length", str(end - start))
++        self.end_headers()
++        data = PAYLOAD[start:end]
++        if chunked:
++            self.write_chunks(data)
++        else:
++            self.wfile.write(data)
++
++    def write_chunks(self, data, *, terminate=True, fragmented=False):
++        for chunk in (data[:11], data[11:16384], data[16384:]):
++            if not chunk:
++                continue
++            line = f"{len(chunk):X} ; note=example\r\n".encode()
++            if fragmented:
++                self.wfile.write(line[:-1])
++                sleep(0.02)
++                self.wfile.write(line[-1:])
++            else:
++                self.wfile.write(line)
++            self.wfile.write(chunk)
++            self.wfile.write(b"\r\n")
++        if terminate:
++            self.wfile.write(b"0\r\nX-Test: ignored\r\n\r\n")
++
++
++def check_download(axel, server, path, output, expected_status):
++    url = f"http://127.0.0.1:{server.server_port}{path}"
++    command = [axel, "-N", "-n", "3", "-T", "2", "-o", str(output)]
++    if path == "/long-request":
++        for i in range(4):
++            command.extend(("-H", f"X-Large-{i}: {LARGE_HEADER}"))
++    try:
++        result = subprocess.run(command + [url], capture_output=True, text=True,
++                                timeout=6, env={**os.environ, "LC_ALL": "C"})
++    finally:
++        server.finished.set()
++
++    assert result.returncode == expected_status, (path, result.stdout, result.stderr)
++    if expected_status == 0:
++        expected_body = b"" if path == "/no-content" else PAYLOAD
++        assert output.read_bytes() == expected_body, f"Incorrect output for {path}"
++    elif path in BAD_BODIES or path in ("/missing-last-chunk", "/changed-framing", "/fixed-short"):
++        assert "Incomplete or invalid HTTP response" in result.stdout
++    else:
++        assert "Invalid or unsupported HTTP response framing" in result.stderr
++    print(f"Passed {path}")
++
++
++def main(axel):
++    cases = {
++        "/chunked": 0,
++        "/chunked-with-length": 0,
++        "/fragmented": 0,
++        "/no-content": 0,
++        "/fixed": 0,
++        "/long-request": 0,
++        "/ranged": 0,
++        "/chunked-range": 0,
++        "/missing-last-chunk": 2,
++        "/changed-framing": 2,
++        "/fixed-short": 2,
++        "/bad-after-probe": 2,
++        "/duplicate-encoding": 1,
++        "/oversized-headers": 1,
++        "/too-many-interim": 1,
++    }
++    cases.update(dict.fromkeys(BAD_BODIES, 2))
++    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
++        server.finished = Event()
++        worker = Thread(target=server.serve_forever)
++        worker.start()
++        try:
++            with TemporaryDirectory() as directory:
++                for path, expected_status in cases.items():
++                    server.finished.clear()
++                    check_download(axel, server, path, Path(directory) / path[1:], expected_status)
++        finally:
++            server.shutdown()
++            worker.join()
++
++
++if __name__ == "__main__":
++    main(str(Path(sys.argv[1]).resolve()))
+--- Makefile.in.orig
++++ Makefile.in
+@@ -118,7 +118,9 @@
+ 	src/abuf.c src/abuf.h src/axel.c src/axel.h src/sleep.h \
+ 	src/sleep.c src/conf.c src/conf.h src/conn.c src/conn.h \
+ 	src/ftp.c src/ftp.h src/hash.c src/hash.h src/http.c \
+-	src/http.h src/random.c src/search.c src/search.h src/ssl.h \
++	src/http.h \
++	src/http_params.c src/http_params.h src/random.c src/search.c src/search.h \
++	src/stfile.c src/stfile.h src/ssl.h \
+ 	src/tcp.c src/tcp.h src/text.c src/dn-match.c src/ssl.c \
+ 	src/ssl_verify.c
+ am__dirstamp = $(am__leading_dot)dirstamp
+@@ -129,7 +131,9 @@
+ 	src/axel-sleep.$(OBJEXT) src/axel-conf.$(OBJEXT) \
+ 	src/axel-conn.$(OBJEXT) src/axel-ftp.$(OBJEXT) \
+ 	src/axel-hash.$(OBJEXT) src/axel-http.$(OBJEXT) \
++	src/axel-http_params.$(OBJEXT) \
+ 	src/axel-random.$(OBJEXT) src/axel-search.$(OBJEXT) \
++	src/axel-stfile.$(OBJEXT) \
+ 	src/axel-tcp.$(OBJEXT) src/axel-text.$(OBJEXT) \
+ 	$(am__objects_1)
+ axel_OBJECTS = $(am_axel_OBJECTS)
+@@ -160,7 +164,9 @@
+ 	src/$(DEPDIR)/axel-conf.Po src/$(DEPDIR)/axel-conn.Po \
+ 	src/$(DEPDIR)/axel-dn-match.Po src/$(DEPDIR)/axel-ftp.Po \
+ 	src/$(DEPDIR)/axel-hash.Po src/$(DEPDIR)/axel-http.Po \
++	src/$(DEPDIR)/axel-http_params.Po \
+ 	src/$(DEPDIR)/axel-random.Po src/$(DEPDIR)/axel-search.Po \
++	src/$(DEPDIR)/axel-stfile.Po \
+ 	src/$(DEPDIR)/axel-sleep.Po src/$(DEPDIR)/axel-ssl.Po \
+ 	src/$(DEPDIR)/axel-ssl_verify.Po src/$(DEPDIR)/axel-tcp.Po \
+ 	src/$(DEPDIR)/axel-text.Po
+@@ -441,7 +447,7 @@
+ AUTOMAKE_OPTIONS = foreign dist-bzip2 dist-xz
+ SUBDIRS = po
+ EXTRA_DIST = scripts/pocheck.awk README.md CONTRIBUTING.md \
+-	doc/axelrc.example doc/axel.txt
++	test/http-download.py doc/axelrc.example doc/axel.txt
+ dist_man_MANS = doc/axel.1
+ PACKAGE_DESC = lightweight command line download accelerator
+ doc_reldate = @RELDATE_PRETTY@
+@@ -451,7 +457,9 @@
+ 	src/abuf.h src/axel.c src/axel.h src/sleep.h src/sleep.c \
+ 	src/conf.c src/conf.h src/conn.c src/conn.h src/ftp.c \
+ 	src/ftp.h src/hash.c src/hash.h src/http.c src/http.h \
+-	src/random.c src/search.c src/search.h src/ssl.h src/tcp.c \
++	src/http_params.c src/http_params.h \
++	src/random.c src/search.c src/search.h \
++	src/stfile.c src/stfile.h src/ssl.h src/tcp.c \
+ 	src/tcp.h src/text.c $(am__append_1)
+ axel_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+ AM_CFLAGS = $(WARN_CFLAGS) -Wno-declaration-after-statement \
+@@ -578,9 +586,13 @@
+ 	src/$(DEPDIR)/$(am__dirstamp)
+ src/axel-http.$(OBJEXT): src/$(am__dirstamp) \
+ 	src/$(DEPDIR)/$(am__dirstamp)
++src/axel-http_params.$(OBJEXT): src/$(am__dirstamp) \
++	src/$(DEPDIR)/$(am__dirstamp)
+ src/axel-random.$(OBJEXT): src/$(am__dirstamp) \
+ 	src/$(DEPDIR)/$(am__dirstamp)
+ src/axel-search.$(OBJEXT): src/$(am__dirstamp) \
++	src/$(DEPDIR)/$(am__dirstamp)
++src/axel-stfile.$(OBJEXT): src/$(am__dirstamp) \
+ 	src/$(DEPDIR)/$(am__dirstamp)
+ src/axel-tcp.$(OBJEXT): src/$(am__dirstamp) \
+ 	src/$(DEPDIR)/$(am__dirstamp)
+@@ -621,8 +633,10 @@
+ @AMDEP_TRUE@@am__include@ @am__quote@src/$(DEPDIR)/axel-ftp.Po@am__quote@ # am--include-marker
+ @AMDEP_TRUE@@am__include@ @am__quote@src/$(DEPDIR)/axel-hash.Po@am__quote@ # am--include-marker
+ @AMDEP_TRUE@@am__include@ @am__quote@src/$(DEPDIR)/axel-http.Po@am__quote@ # am--include-marker
++@AMDEP_TRUE@@am__include@ @am__quote@src/$(DEPDIR)/axel-http_params.Po@am__quote@ # am--include-marker
+ @AMDEP_TRUE@@am__include@ @am__quote@src/$(DEPDIR)/axel-random.Po@am__quote@ # am--include-marker
+ @AMDEP_TRUE@@am__include@ @am__quote@src/$(DEPDIR)/axel-search.Po@am__quote@ # am--include-marker
++@AMDEP_TRUE@@am__include@ @am__quote@src/$(DEPDIR)/axel-stfile.Po@am__quote@ # am--include-marker
+ @AMDEP_TRUE@@am__include@ @am__quote@src/$(DEPDIR)/axel-sleep.Po@am__quote@ # am--include-marker
+ @AMDEP_TRUE@@am__include@ @am__quote@src/$(DEPDIR)/axel-ssl.Po@am__quote@ # am--include-marker
+ @AMDEP_TRUE@@am__include@ @am__quote@src/$(DEPDIR)/axel-ssl_verify.Po@am__quote@ # am--include-marker
+@@ -756,6 +770,13 @@
+ @AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
+ @am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(axel_CFLAGS) $(CFLAGS) -c -o src/axel-http.o `test -f 'src/http.c' || echo '$(srcdir)/'`src/http.c
+ 
++src/axel-http_params.o: src/http_params.c
++@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(axel_CFLAGS) $(CFLAGS) -MT src/axel-http_params.o -MD -MP -MF src/$(DEPDIR)/axel-http_params.Tpo -c -o src/axel-http_params.o `test -f 'src/http_params.c' || echo '$(srcdir)/'`src/http_params.c
++@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) src/$(DEPDIR)/axel-http_params.Tpo src/$(DEPDIR)/axel-http_params.Po
++@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='src/http_params.c' object='src/axel-http_params.o' libtool=no @AMDEPBACKSLASH@
++@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
++@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(axel_CFLAGS) $(CFLAGS) -c -o src/axel-http_params.o `test -f 'src/http_params.c' || echo '$(srcdir)/'`src/http_params.c
++
+ src/axel-http.obj: src/http.c
+ @am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(axel_CFLAGS) $(CFLAGS) -MT src/axel-http.obj -MD -MP -MF src/$(DEPDIR)/axel-http.Tpo -c -o src/axel-http.obj `if test -f 'src/http.c'; then $(CYGPATH_W) 'src/http.c'; else $(CYGPATH_W) '$(srcdir)/src/http.c'; fi`
+ @am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) src/$(DEPDIR)/axel-http.Tpo src/$(DEPDIR)/axel-http.Po
+@@ -763,6 +784,13 @@
+ @AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
+ @am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(axel_CFLAGS) $(CFLAGS) -c -o src/axel-http.obj `if test -f 'src/http.c'; then $(CYGPATH_W) 'src/http.c'; else $(CYGPATH_W) '$(srcdir)/src/http.c'; fi`
+ 
++src/axel-http_params.obj: src/http_params.c
++@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(axel_CFLAGS) $(CFLAGS) -MT src/axel-http_params.obj -MD -MP -MF src/$(DEPDIR)/axel-http_params.Tpo -c -o src/axel-http_params.obj `if test -f 'src/http_params.c'; then $(CYGPATH_W) 'src/http_params.c'; else $(CYGPATH_W) '$(srcdir)/src/http_params.c'; fi`
++@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) src/$(DEPDIR)/axel-http_params.Tpo src/$(DEPDIR)/axel-http_params.Po
++@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='src/http_params.c' object='src/axel-http_params.obj' libtool=no @AMDEPBACKSLASH@
++@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
++@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(axel_CFLAGS) $(CFLAGS) -c -o src/axel-http_params.obj `if test -f 'src/http_params.c'; then $(CYGPATH_W) 'src/http_params.c'; else $(CYGPATH_W) '$(srcdir)/src/http_params.c'; fi`
++
+ src/axel-random.o: src/random.c
+ @am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(axel_CFLAGS) $(CFLAGS) -MT src/axel-random.o -MD -MP -MF src/$(DEPDIR)/axel-random.Tpo -c -o src/axel-random.o `test -f 'src/random.c' || echo '$(srcdir)/'`src/random.c
+ @am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) src/$(DEPDIR)/axel-random.Tpo src/$(DEPDIR)/axel-random.Po
+@@ -784,12 +812,26 @@
+ @AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
+ @am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(axel_CFLAGS) $(CFLAGS) -c -o src/axel-search.o `test -f 'src/search.c' || echo '$(srcdir)/'`src/search.c
+ 
++src/axel-stfile.o: src/stfile.c
++@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(axel_CFLAGS) $(CFLAGS) -MT src/axel-stfile.o -MD -MP -MF src/$(DEPDIR)/axel-stfile.Tpo -c -o src/axel-stfile.o `test -f 'src/stfile.c' || echo '$(srcdir)/'`src/stfile.c
++@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) src/$(DEPDIR)/axel-stfile.Tpo src/$(DEPDIR)/axel-stfile.Po
++@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='src/stfile.c' object='src/axel-stfile.o' libtool=no @AMDEPBACKSLASH@
++@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
++@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(axel_CFLAGS) $(CFLAGS) -c -o src/axel-stfile.o `test -f 'src/stfile.c' || echo '$(srcdir)/'`src/stfile.c
++
+ src/axel-search.obj: src/search.c
+ @am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(axel_CFLAGS) $(CFLAGS) -MT src/axel-search.obj -MD -MP -MF src/$(DEPDIR)/axel-search.Tpo -c -o src/axel-search.obj `if test -f 'src/search.c'; then $(CYGPATH_W) 'src/search.c'; else $(CYGPATH_W) '$(srcdir)/src/search.c'; fi`
+ @am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) src/$(DEPDIR)/axel-search.Tpo src/$(DEPDIR)/axel-search.Po
+ @AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='src/search.c' object='src/axel-search.obj' libtool=no @AMDEPBACKSLASH@
+ @AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
+ @am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(axel_CFLAGS) $(CFLAGS) -c -o src/axel-search.obj `if test -f 'src/search.c'; then $(CYGPATH_W) 'src/search.c'; else $(CYGPATH_W) '$(srcdir)/src/search.c'; fi`
++
++src/axel-stfile.obj: src/stfile.c
++@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(axel_CFLAGS) $(CFLAGS) -MT src/axel-stfile.obj -MD -MP -MF src/$(DEPDIR)/axel-stfile.Tpo -c -o src/axel-stfile.obj `if test -f 'src/stfile.c'; then $(CYGPATH_W) 'src/stfile.c'; else $(CYGPATH_W) '$(srcdir)/src/stfile.c'; fi`
++@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) src/$(DEPDIR)/axel-stfile.Tpo src/$(DEPDIR)/axel-stfile.Po
++@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='src/stfile.c' object='src/axel-stfile.obj' libtool=no @AMDEPBACKSLASH@
++@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
++@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(axel_CFLAGS) $(CFLAGS) -c -o src/axel-stfile.obj `if test -f 'src/stfile.c'; then $(CYGPATH_W) 'src/stfile.c'; else $(CYGPATH_W) '$(srcdir)/src/stfile.c'; fi`
+ 
+ src/axel-tcp.o: src/tcp.c
+ @am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(axel_CFLAGS) $(CFLAGS) -MT src/axel-tcp.o -MD -MP -MF src/$(DEPDIR)/axel-tcp.Tpo -c -o src/axel-tcp.o `test -f 'src/tcp.c' || echo '$(srcdir)/'`src/tcp.c
+@@ -1268,8 +1310,10 @@
+ 	-rm -f src/$(DEPDIR)/axel-ftp.Po
+ 	-rm -f src/$(DEPDIR)/axel-hash.Po
+ 	-rm -f src/$(DEPDIR)/axel-http.Po
++	-rm -f src/$(DEPDIR)/axel-http_params.Po
+ 	-rm -f src/$(DEPDIR)/axel-random.Po
+ 	-rm -f src/$(DEPDIR)/axel-search.Po
++	-rm -f src/$(DEPDIR)/axel-stfile.Po
+ 	-rm -f src/$(DEPDIR)/axel-sleep.Po
+ 	-rm -f src/$(DEPDIR)/axel-ssl.Po
+ 	-rm -f src/$(DEPDIR)/axel-ssl_verify.Po
+@@ -1333,8 +1377,10 @@
+ 	-rm -f src/$(DEPDIR)/axel-ftp.Po
+ 	-rm -f src/$(DEPDIR)/axel-hash.Po
+ 	-rm -f src/$(DEPDIR)/axel-http.Po
++	-rm -f src/$(DEPDIR)/axel-http_params.Po
+ 	-rm -f src/$(DEPDIR)/axel-random.Po
+ 	-rm -f src/$(DEPDIR)/axel-search.Po
++	-rm -f src/$(DEPDIR)/axel-stfile.Po
+ 	-rm -f src/$(DEPDIR)/axel-sleep.Po
+ 	-rm -f src/$(DEPDIR)/axel-ssl.Po
+ 	-rm -f src/$(DEPDIR)/axel-ssl_verify.Po
+@@ -1420,3 +1466,7 @@
+ # Tell versions [3.59,3.63) of GNU make to not export all variables.
+ # Otherwise a system limit (for SysV at least) may be exceeded.
+ .NOEXPORT:
++
++.PHONY: check-http
++check-http: axel
++	python3 $(srcdir)/test/http-download.py ./axel
