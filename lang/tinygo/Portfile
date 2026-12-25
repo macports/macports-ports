@@ -1,0 +1,126 @@
+# -*- coding: utf-8; mode: tcl; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- vim:fenc=utf-8:ft=tcl:et:sw=4:ts=4:sts=4
+
+PortSystem          1.0
+PortGroup           golang 1.0
+
+go.setup            github.com/tinygo-org/tinygo 0.45.0 v
+go.offline_build    no
+go.toolchain_min    1.26
+revision            0
+
+categories          lang devel
+license             BSD
+maintainers         {gmail.com:herby.gillot @herbygillot} \
+                    openmaintainer
+
+description         Go compiler for microcontrollers, WebAssembly and small places
+
+long_description    TinyGo is a Go compiler based on LLVM, intended for use in \
+                    small places such as microcontrollers, WebAssembly and \
+                    command line tools. It supports many boards, including \
+                    Arduino, the Raspberry Pi Pico, BBC micro:bit and Adafruit \
+                    boards, as well as WASI and the browser.
+
+homepage            https://tinygo.org
+
+set llvm_version    22
+set llvm_prefix     ${prefix}/libexec/llvm-${llvm_version}
+set tinygo_root     ${prefix}/libexec/${name}
+
+# TinyGo's support tree holds about 900 MB of Go sources generated from SVD
+# files (src/device), plus the libc and compiler-rt sources it builds for each
+# target. They come from 15 git submodules, one of which (cmsis-svd-data) is
+# several GB. The upstream release archive carries these files already
+# generated. They are the same on every platform, so this port uses one fixed
+# archive and only takes those files from it. The compiler itself is built
+# here from source against MacPorts LLVM.
+set support_distfile \
+                    ${name}${version}.darwin-arm64.tar.gz
+master_sites-append https://github.com/tinygo-org/tinygo/releases/download/v${version}/:support
+distfiles-append    ${support_distfile}:support
+extract.only        ${distname}${extract.suffix}
+
+checksums           ${distname}${extract.suffix} \
+                    rmd160  14daff9d0639f4823844e5f9de87b8eaecbca522 \
+                    sha256  0df98f3fff26706b244a1969b7838576eff72418b7cdea6d9d616cb427ce3832 \
+                    size    2246946 \
+                    ${support_distfile} \
+                    rmd160  238e04b4848fd47fe88afaa397d9cced8c30c48d \
+                    sha256  3feb25a3f5c0a9f95351724bd587611ff80fba29a6e26100d777ff8fe5c513a7 \
+                    size    165364457
+
+supported_archs     arm64 x86_64
+
+depends_lib-append  port:llvm-${llvm_version} \
+                    port:zlib \
+                    port:clang-${llvm_version}
+
+# TinyGo compiles the Go standard library from the Go installation it finds
+# in PATH, and uses wasm-opt for WebAssembly targets.
+depends_run-append  port:go \
+                    port:binaryen
+
+compiler.cxx_standard 2017
+
+# Point TinyGo at the clang, ld.lld and wasm-ld of MacPorts LLVM instead of
+# Homebrew's.
+patchfiles          patch-macports-llvm-paths.diff
+
+post-patch {
+    reinplace "s|@LLVM_PREFIX@|${llvm_prefix}|g" ${worksrcpath}/builder/commands.go
+}
+
+post-extract {
+    file mkdir ${workpath}/support
+    system -W ${workpath}/support "tar -xzf ${distpath}/${support_distfile}"
+}
+
+build.env-append    "CGO_CPPFLAGS=-I${llvm_prefix}/include ${configure.cppflags}" \
+                    "CGO_LDFLAGS=-L${llvm_prefix}/lib -Wl,-rpath,${llvm_prefix}/lib ${configure.ldflags}"
+
+build.args-append   -o build/${name} \
+                    -tags \"llvm${llvm_version} osusergo\" \
+                    -ldflags=\"-X github.com/tinygo-org/tinygo/goenv.TINYGOROOT=${tinygo_root} -X github.com/tinygo-org/tinygo/goenv.clangResourceDir=${llvm_prefix}/lib/clang/${llvm_version}\"
+
+destroot {
+    set root ${destroot}${tinygo_root}
+    set support ${workpath}/support/${name}
+
+    xinstall -d ${root}/bin
+    xinstall -m 0755 ${worksrcpath}/build/${name} ${root}/bin/
+    ln -s ${tinygo_root}/bin/${name} ${destroot}${prefix}/bin/${name}
+
+    # Sources and targets from the source tarball.
+    copy ${worksrcpath}/src ${worksrcpath}/targets ${root}/
+
+    # Generated device sources and the net submodule, which the source tarball
+    # does not have.
+    delete ${root}/src/device ${root}/src/net
+    copy ${support}/src/device ${root}/src/
+    copy ${support}/src/net ${root}/src/
+    delete ${root}/src/net/.git
+
+    # C library and compiler-rt sources. Clang's own headers come from
+    # clang-${llvm_version} instead, so they match the clang that uses them.
+    copy ${support}/lib ${root}/
+    delete ${root}/lib/clang
+
+    xinstall -d ${destroot}${prefix}/share/doc/${name}
+    xinstall -m 0644 -W ${worksrcpath} LICENSE README.md CHANGELOG.md \
+        ${destroot}${prefix}/share/doc/${name}/
+}
+
+# The source tree is a valid TINYGOROOT for this check.
+test.run            yes
+test.cmd            build/${name}
+test.target         version
+test.env-append     TINYGOROOT=${worksrcpath}
+
+notes "
+TinyGo is built against MacPorts LLVM ${llvm_version}, not TinyGo's own LLVM\
+fork. ESP32 and other Xtensa targets need that fork and do not work with this\
+port. ARM, RISC-V, AVR and WebAssembly targets work.
+
+Flashing tools such as avrdude or openocd are not installed with TinyGo.\
+Install the ones your board needs.
+"
