@@ -1,0 +1,139 @@
+MacPorts rustc NLL keeps a mutable borrow of Members across the
+get_or_put_hashed loop when a later iteration returns a reference into
+self. Grow first without returning a borrow, then insert or look up.
+--- src/ast/scope.rs.orig
++++ src/ast/scope.rs
+@@ -242,66 +242,82 @@
+     /// The entry for `name`, inserted with `Member::default()` if absent.
+     pub fn get_or_put_hashed(&mut self, hash: u32, name: &'a [u8]) -> MembersGetOrPut<'_> {
+         loop {
+-            match self {
++            let grow = match self {
+                 Members::Empty => {
+                     *self = Members::Small(InlineMembers::new());
++                    continue;
+                 }
+                 Members::Small(inline) => {
+-                    let found = inline.find(hash, name);
+-                    if found.is_some() || (inline.len as usize) < 4 {
+-                        let i = match found {
+-                            Some(i) => i,
+-                            None => inline.push(hash, name),
+-                        };
+-                        return MembersGetOrPut {
+-                            found_existing: found.is_some(),
+-                            value_ptr: &mut inline.slots.members[i],
+-                        };
+-                    }
+-                    *self = Members::Inline(inline.grow());
++                    inline.find(hash, name).is_none() && (inline.len as usize) >= 4
+                 }
+                 Members::Inline(inline) => {
+-                    let found = inline.find(hash, name);
+-                    if found.is_some() || (inline.len as usize) < Self::INLINE_MAX {
+-                        let i = match found {
+-                            Some(i) => i,
+-                            None => inline.push(hash, name),
+-                        };
+-                        return MembersGetOrPut {
+-                            found_existing: found.is_some(),
+-                            value_ptr: &mut inline.slots.members[i],
+-                        };
+-                    }
+-                    self.to_table(Self::INLINE_MAX * 2);
++                    inline.find(hash, name).is_none()
++                        && (inline.len as usize) >= Self::INLINE_MAX
+                 }
+-                Members::Table(table) => {
+-                    return match table.entry(
+-                        Self::table_hash(hash),
+-                        |e| e.hash == hash && e.name == name,
+-                        |e| Self::table_hash(e.hash),
+-                    ) {
+-                        bun_collections::hashbrown::hash_table::Entry::Occupied(o) => {
+-                            MembersGetOrPut {
+-                                found_existing: true,
+-                                value_ptr: &mut o.into_mut().member,
+-                            }
+-                        }
+-                        bun_collections::hashbrown::hash_table::Entry::Vacant(v) => {
+-                            MembersGetOrPut {
+-                                found_existing: false,
+-                                value_ptr: &mut v
+-                                    .insert(MemberEntry {
+-                                        name,
+-                                        hash,
+-                                        member: Member::default(),
+-                                    })
+-                                    .into_mut()
+-                                    .member,
+-                            }
+-                        }
+-                    };
++                Members::Table(_) => false,
++            };
++            if !grow {
++                break;
++            }
++            match self {
++                Members::Small(inline) => {
++                    *self = Members::Inline(inline.grow());
++                }
++                Members::Inline(_) => {
++                    self.to_table(Self::INLINE_MAX * 2);
++                }
++                _ => unreachable!(),
++            }
++        }
++        match self {
++            Members::Small(inline) => {
++                let found = inline.find(hash, name);
++                let i = match found {
++                    Some(i) => i,
++                    None => inline.push(hash, name),
++                };
++                MembersGetOrPut {
++                    found_existing: found.is_some(),
++                    value_ptr: &mut inline.slots.members[i],
++                }
++            }
++            Members::Inline(inline) => {
++                let found = inline.find(hash, name);
++                let i = match found {
++                    Some(i) => i,
++                    None => inline.push(hash, name),
++                };
++                MembersGetOrPut {
++                    found_existing: found.is_some(),
++                    value_ptr: &mut inline.slots.members[i],
+                 }
+             }
++            Members::Table(table) => match table.entry(
++                Self::table_hash(hash),
++                |e| e.hash == hash && e.name == name,
++                |e| Self::table_hash(e.hash),
++            ) {
++                bun_collections::hashbrown::hash_table::Entry::Occupied(o) => {
++                    MembersGetOrPut {
++                        found_existing: true,
++                        value_ptr: &mut o.into_mut().member,
++                    }
++                }
++                bun_collections::hashbrown::hash_table::Entry::Vacant(v) => {
++                    MembersGetOrPut {
++                        found_existing: false,
++                        value_ptr: &mut v
++                            .insert(MemberEntry {
++                                name,
++                                hash,
++                                member: Member::default(),
++                            })
++                            .into_mut()
++                            .member,
++                    }
++                }
++            },
++            Members::Empty => unreachable!(),
+         }
+     }
+ 
