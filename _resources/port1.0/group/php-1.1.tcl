@@ -378,6 +378,16 @@ proc php.add_port_code {} {
         legacysupport.newest_darwin_requires_legacy 15
     }
 
+    # https://news-web.php.net/php.internals/131708
+    # https://wiki.php.net/rfc/min_supported_versions_php_8_6
+    if {[vercmp ${php.branch} >= 8.4]} {
+        compiler.c_standard 2011
+        compiler.blacklist-append {clang < 700}
+    } else {
+        configure.cflags-append -std=gnu99
+        compiler.c_standard 1999
+    }
+
     # Set up distfiles default for non-bundled extensions.
     default distname        {${php.rootname}-${version}}
 
