@@ -4,9 +4,9 @@ PortSystem          1.0
 PortGroup           github 1.0
 
 name                afm
-github.setup        scouzi1966 maclocal-api 0.9.19 v
+github.setup        scouzi1966 maclocal-api 0.9.23 v
 github.tarball_from archive
-revision            1
+revision            0
 
 categories          llm
 license             MIT
@@ -20,8 +20,9 @@ long_description    AFM provides a local AI server and command-line interface wi
                     Apple Foundation Models, MLX models, and a bundled WebUI.
 
 set source_distfile ${github.project}-${version}${extract.suffix}
-# git ls-tree v${version} vendor/llama.cpp
-set llama_commit    5266f24da75dc449bd56cbed7addb9c8e4a6a73e
+# git ls-tree v${version} vendor/llama.cpp or https://github.com/scouzi1966/maclocal-api/tree/main/vendor
+# full commit hash only
+set llama_commit    f685afc53a2a937365b2e3436a59dd7a2749f6d3
 set llama_distfile  llama.cpp-${llama_commit}${extract.suffix}
 
 distfiles           ${source_distfile}
@@ -29,13 +30,13 @@ master_sites-append https://github.com/ggml-org/llama.cpp/archive/${llama_commit
 distfiles-append    ${llama_distfile}:llama
 extract.rename      no
 checksums           ${source_distfile} \
-                    rmd160  c82ef71b51ccb42b1acd5b27930d00d11d346c1c \
-                    sha256  639bde326928b9d71ac5b4740b886f7550316498a160d9f8360e72464f2c765c \
-                    size    49052280 \
+                    rmd160  e39210ff2ac4d26e3584656f8444d2209e15c670 \
+                    sha256  b440f6e54faf6acb402a30c9e63b92f4182f26c6dffaf3e9e8e91fe92edd25c8 \
+                    size    51025111 \
                     ${llama_distfile} \
-                    rmd160  1a949e339ef3c84e409d383b8add5c8e8354e4ed \
-                    sha256  2de0d87eda4696e9f6bbd771d4c623267f4e95856cce6f99793f91522f993e43 \
-                    size    37302025
+                    rmd160  ba997567279fa4e128277a183b416a5a9eb70f86 \
+                    sha256  f0505091c2232b38e4a5365df887feed067bef8c8122cc7167935ddfabe3cb74 \
+                    size    41740686
 set git_env         [list GIT_CONFIG_COUNT=1 \
                           GIT_CONFIG_KEY_0=core.fsmonitor \
                           GIT_CONFIG_VALUE_0=false]
@@ -49,11 +50,20 @@ post-extract {
         "env ${git_env} swift package --disable-sandbox --force-resolved-versions resolve"
 }
 
-# AFMKit 0.1.18-rc.5 in Package.resolved uses Foundation Models APIs removed or changed in the Xcode 27 SDK.
+# The pinned AFMKit uses Foundation Models APIs removed or changed in the Xcode 27 SDK.
 patchfiles-append   patch-afmkit-xcode27.patch
 patch.dir           ${worksrcpath}/.build/checkouts/AFMKit
 patch.args          -p1
 
+set ui_path         ${worksrcpath}/vendor/llama.cpp/ui/apps/chat
+
+post-patch {
+    # Match AFM's release WebUI overlay.
+    system -W ${ui_path} "git apply --no-index ${worksrcpath}/Scripts/patches/webui-chat.patch"
+    set overlay ${worksrcpath}/Scripts/webui
+    xinstall -m 0644 ${overlay}/afm.svg ${ui_path}/scripts
+    xinstall -m 0644 {*}[glob -directory ${overlay} *.svelte *.ts] ${ui_path}/src/lib
+}
 
 depends_build       port:nodejs24 \
                     port:npm11
@@ -65,18 +75,17 @@ if {${os.major} < 27} {
                     27
 }
 
-# SwiftPM sandbox blocks package/plugin subprocesses under MacPorts
 pre-build {
-    set ui_path ${worksrcpath}/vendor/llama.cpp/tools/ui
-    system -W ${ui_path} "${prefix}/bin/npm ci --cache ${workpath}/npm-cache"
-    system -W ${ui_path} "${prefix}/bin/npm run build"
-    file mkdir ${worksrcpath}/Resources
-    file delete -force ${worksrcpath}/Resources/webui
-    copy ${ui_path}/dist ${worksrcpath}/Resources/webui
+    # Keep npm on the pinned SvelteKit version despite optional peer dependencies.
+    system -W ${ui_path} "${prefix}/bin/npm ci --cache ${workpath}/npm-cache --legacy-peer-deps --no-audit --no-fund"
+    set ui_revision [string range ${llama_commit} 0 11]
+    system -W ${ui_path} \
+        "env VITE_PUBLIC_APP_NAME=AFM LLAMA_UI_OUT_DIR=./dist LLAMA_BUILD_NUMBER=${ui_revision} ${prefix}/bin/npm run build"
 }
 
 # SwiftPM's default swiftbuild engine in Xcode 27 repeatedly fails to emit
 # afm-primary.d for this release; the native engine builds the pinned package.
+# Disable SwiftPM's sandbox so package and plugin subprocesses can run under MacPorts.
 build.cmd           swift
 build.target        build
 build.env-append    {*}${git_env}
@@ -96,8 +105,6 @@ set launcher_script ${name}-launcher.sh
 set release_dir     ${worksrcpath}/.build/arm64-apple-macosx/release
 
 destroot {
-    set webui_src ${worksrcpath}/Resources/webui
-
     xinstall -d ${destroot}${afm_home} ${destroot}${prefix}/bin \
                ${destroot}${config_path}
     xinstall -m 0755 ${release_dir}/${name} ${destroot}${afm_home}/${name}
@@ -108,7 +115,7 @@ destroot {
         copy ${release_dir}/${bundle} ${destroot}${afm_home}/${bundle}
     }
     xinstall -d ${destroot}${afm_home}/Resources
-    copy ${webui_src} ${destroot}${afm_home}/Resources/webui
+    copy ${ui_path}/dist ${destroot}${afm_home}/Resources/webui
 
     xinstall -m 0755 ${filespath}/${launcher_script} ${destroot}${prefix}/bin/${name}
     reinplace "s|@@AFM_HOME@@|${afm_home}|g" ${destroot}${prefix}/bin/${name}
