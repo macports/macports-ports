@@ -80,7 +80,7 @@ proc python_get_version {} {
 
 proc python_get_default_version {} {
     global python.versions
-    set def_v 314
+    set def_v 315
     if {[info exists python.versions] && ${def_v} ni ${python.versions}} {
         return [lindex ${python.versions} end]
     } else {
