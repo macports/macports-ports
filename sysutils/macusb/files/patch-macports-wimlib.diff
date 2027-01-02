@@ -1,0 +1,373 @@
+# Use the MacPorts wimlib dependency without embedding an upstream binary.
+--- a/macUSBHelper/Workflow/Windows/HelperWorkflowWindowsBundledWimlib.swift
++++ b/macUSBHelper/Workflow/Windows/HelperWorkflowWindowsBundledWimlib.swift
+@@ -2,38 +2,42 @@
+ import Foundation
+ import Security
+ 
+-/// The `wimlib-imagex` program embedded in the app bundle next to the helper.
+-///
+-/// The app bundle can belong to the logged-in user, so the helper never runs the bundled file
+-/// in place. It copies the file into its private `root:wheel` 0700 work directory (see
+-/// `HelperPrivateWorkDirectory`), verifies the code signature of that copy, and runs only the
+-/// copy. The helper does not search `PATH`, Homebrew, or MacPorts locations for the program.
+-enum HelperWorkflowWindowsBundledWimlib {
+-    static let executableName = "wimlib-imagex"
+-    static let codeIdentifier = "com.kruszoneq.macusb.thirdparty.wimlib-imagex"
+-
+-    static var codeRequirement: String {
+-        "anchor apple generic and certificate leaf[subject.OU] = \"\(HelperConnectionSecurityPolicy.teamIdentifier)\" and identifier \"\(codeIdentifier)\""
+-    }
+-
+-    private static let processPathBufferSize = 4_096
+-
++/// Use the MacPorts executable at a fixed path. The privileged helper
++/// accepts only a root-owned file under protected directories.
++enum HelperWorkflowWindowsWimlib {
+     struct Failure: Error, CustomStringConvertible {
+         let description: String
+     }
+ 
+-    /// Bundled program in the folder that contains the running helper executable
+-    /// (`macUSB.app/Contents/Library/Helpers`).
+-    static func bundledExecutableURL() throws -> URL {
+-        var buffer = [CChar](repeating: 0, count: processPathBufferSize)
+-        let length = buffer.withUnsafeMutableBufferPointer { pointer in
+-            proc_pidpath(getpid(), pointer.baseAddress, UInt32(pointer.count))
++    static func macPortsExecutableURL() throws -> URL {
++        let url = URL(fileURLWithPath: "@PREFIX@/bin/wimlib-imagex")
++        try requireProtectedPath(url.path, type: S_IFREG)
++        var directory = url.deletingLastPathComponent()
++        while directory.path != "/" {
++            try requireProtectedPath(directory.path, type: S_IFDIR)
++            directory.deleteLastPathComponent()
+         }
+-        guard length > 0 else {
+-            throw Failure(description: "proc_pidpath failed: \(String(cString: strerror(errno)))")
++        return url
++    }
++
++    private static func requireProtectedPath(_ path: String, type: mode_t) throws {
++        var status = stat()
++        guard lstat(path, &status) == 0,
++              (status.st_mode & S_IFMT) == type,
++              status.st_uid == 0,
++              (status.st_mode & (S_IWGRP | S_IWOTH)) == 0,
++              hasNoExtendedACL(path) else {
++            throw Failure(description: "Unsafe MacPorts wimlib path: \(path)")
+         }
+-        let helperURL = URL(fileURLWithPath: String(cString: buffer))
+-        return helperURL.deletingLastPathComponent().appendingPathComponent(executableName)
++    }
++
++    private static func hasNoExtendedACL(_ path: String) -> Bool {
++        guard let acl = acl_get_link_np(path, ACL_TYPE_EXTENDED) else {
++            return errno == ENOENT
++        }
++        defer { acl_free(UnsafeMutableRawPointer(acl)) }
++        // Reject ACLs so write access cannot be granted outside the mode bits.
++        return false
+     }
+ 
+     /// Makes the private copy executable by its owner only.
+@@ -43,7 +47,7 @@
+         }
+     }
+ 
+-    /// Verifies every architecture of the file against the team and code identifier requirement.
++    /// Validate the code signature on every architecture of the private copy.
+     static func verifySignature(of url: URL) throws {
+         var staticCode: SecStaticCode?
+         let createStatus = SecStaticCodeCreateWithPath(url as CFURL, [], &staticCode)
+@@ -51,16 +55,10 @@
+             throw Failure(description: "cannot read the code signature of \(url.path): \(statusDescription(createStatus))")
+         }
+ 
+-        var requirement: SecRequirement?
+-        let requirementStatus = SecRequirementCreateWithString(codeRequirement as CFString, [], &requirement)
+-        guard requirementStatus == errSecSuccess, let requirement else {
+-            throw Failure(description: "cannot create the code requirement: \(statusDescription(requirementStatus))")
+-        }
+-
+         let flags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSStrictValidate)
+-        let validityStatus = SecStaticCodeCheckValidity(staticCode, flags, requirement)
++        let validityStatus = SecStaticCodeCheckValidity(staticCode, flags, nil)
+         guard validityStatus == errSecSuccess else {
+-            throw Failure(description: "code signature of \(url.path) does not satisfy the requirement: \(statusDescription(validityStatus))")
++            throw Failure(description: "code signature of \(url.path) is invalid: \(statusDescription(validityStatus))")
+         }
+     }
+ 
+@@ -71,27 +69,27 @@
+ }
+ 
+ extension HelperWorkflowExecutor {
+-    /// Copies the bundled `wimlib-imagex` into the helper's private work directory, verifies
++    /// Copies the MacPorts `wimlib-imagex` into the helper's private work directory, verifies
+     /// the copy, and returns its path. Runs before the target is formatted, so a missing or
+     /// rejected program stops the workflow without changing the USB drive.
+-    func prepareWindowsBundledWimlibExecutable(stage: WorkflowStage) throws -> String {
++    func prepareWindowsWimlibExecutable(stage: WorkflowStage) throws -> String {
+         do {
+             let workDirectory = try windowsPrivateWorkDirectory(stage: stage)
+-            let bundledURL = try HelperWorkflowWindowsBundledWimlib.bundledExecutableURL()
+-            let staged = try DownloaderAssemblyPrivateStaging.stage(bundledURL, into: workDirectory)
+-            try HelperWorkflowWindowsBundledWimlib.restrictToOwnerExecution(staged.url)
+-            try HelperWorkflowWindowsBundledWimlib.verifySignature(of: staged.url)
+-            emitWindowsBundledWimlibLog(
+-                "Bundled wimlib-imagex verified: source=\(DiagnosticPath.name(bundledURL)), copy=\(DiagnosticPath.name(staged.url)), mode=\(staged.mode.rawValue), identifier=\(HelperWorkflowWindowsBundledWimlib.codeIdentifier)",
++            let executableURL = try HelperWorkflowWindowsWimlib.macPortsExecutableURL()
++            let staged = try DownloaderAssemblyPrivateStaging.stage(executableURL, into: workDirectory)
++            try HelperWorkflowWindowsWimlib.restrictToOwnerExecution(staged.url)
++            try HelperWorkflowWindowsWimlib.verifySignature(of: staged.url)
++            emitWindowsWimlibLog(
++                "MacPorts wimlib-imagex verified: source=\(DiagnosticPath.name(executableURL)), copy=\(DiagnosticPath.name(staged.url)), mode=\(staged.mode.rawValue)",
+                 stage: stage
+             )
+             return staged.url.path
+         } catch {
+-            emitWindowsBundledWimlibLog("Bundled wimlib-imagex rejected: \(error)", stage: stage, isError: true)
++            emitWindowsWimlibLog("MacPorts wimlib-imagex rejected: \(error)", stage: stage, isError: true)
+             throw HelperExecutionError.failed(
+                 stage: stage.key,
+                 exitCode: -1,
+-                description: HelperWindowsWimErrorLocalizationKey.bundledToolUnavailable.rawValue
++                description: HelperWindowsWimErrorLocalizationKey.toolUnavailable.rawValue
+             )
+         }
+     }
+@@ -105,19 +103,19 @@
+         let prepared = try HelperPrivateWorkDirectory.prepare(attempt: monitor.target.attempt)
+         privateWorkDirectoryURL = prepared.url
+         if !prepared.removedEntries.isEmpty {
+-            emitWindowsBundledWimlibLog(
++            emitWindowsWimlibLog(
+                 "Private work directory: removed entries left by earlier attempts: \(prepared.removedEntries.joined(separator: ", ")).",
+                 stage: stage
+             )
+         }
+-        emitWindowsBundledWimlibLog(
++        emitWindowsWimlibLog(
+             "Private work directory ready: \(DiagnosticPath.name(prepared.url)) (owner-only, not accessible to other users).",
+             stage: stage
+         )
+         return prepared.url
+     }
+ 
+-    private func emitWindowsBundledWimlibLog(_ message: String, stage: WorkflowStage, isError: Bool = false) {
++    private func emitWindowsWimlibLog(_ message: String, stage: WorkflowStage, isError: Bool = false) {
+         if isError {
+             HelperDiagnosticLogging.error(message, stage: .usb)
+         } else {
+--- a/macUSBHelper/Workflow/Windows/HelperWorkflowWindowsSourceLogic.swift
++++ b/macUSBHelper/Workflow/Windows/HelperWorkflowWindowsSourceLogic.swift
+@@ -51,7 +51,7 @@
+         )
+ 
+         if shouldSplitWim {
+-            windowsWimlibExecutablePath = try prepareWindowsBundledWimlibExecutable(stage: stage)
++            windowsWimlibExecutablePath = try prepareWindowsWimlibExecutable(stage: stage)
+ 
+             if let installWimInfo, isWindowsWimSolid(atPath: installWimInfo.path) {
+                 windowsInstallWimIsSolid = true
+--- a/macUSB.xcodeproj/project.pbxproj
++++ b/macUSB.xcodeproj/project.pbxproj
+@@ -840,8 +840,6 @@
+ 				E10000012F0000010000000A /* CopyFiles */,
+ 				A10000012F00000100000008 /* CopyFiles */,
+ 				A10000012F00000100000009 /* CopyFiles */,
+-				EE0000092F00000100000001 /* CopyFiles */,
+-				EE00000A2F00000100000001 /* Embed wimlib-imagex */,
+ 			);
+ 			buildRules = (
+ 			);
+--- a/macUSB/Shared/Localization/HelperWorkflowLocalizationKeys.swift
++++ b/macUSB/Shared/Localization/HelperWorkflowLocalizationKeys.swift
+@@ -8,7 +8,7 @@
+ enum HelperWindowsWimErrorLocalizationKey: String {
+     case insufficientSpace = "finish.windows.error.wim_export.insufficient_space.description"
+     case directoryCreation = "finish.windows.error.wim_export.directory_creation.description"
+-    case bundledToolUnavailable = "finish.windows.error.wimlib_bundle.description"
++    case toolUnavailable = "finish.windows.error.wimlib_bundle.description"
+ }
+ 
+ enum HelperWindowsCopyErrorLocalizationKey: String {
+--- a/macUSB/Resources/FinishUSB.xcstrings
++++ b/macUSB/Resources/FinishUSB.xcstrings
+@@ -7322,91 +7322,91 @@
+         "de" : {
+           "stringUnit" : {
+             "state" : "translated",
+-            "value" : "Das in macUSB enthaltene Programm wimlib ist nicht verfügbar oder hat die Überprüfung nicht bestanden. Installiere die App erneut."
+-          }
+-        },
+-        "en" : {
+-          "stringUnit" : {
+-            "state" : "translated",
+-            "value" : "The wimlib tool included with macUSB is unavailable or failed verification. Reinstall the app."
+-          }
+-        },
+-        "es" : {
+-          "stringUnit" : {
+-            "state" : "translated",
+-            "value" : "La herramienta wimlib incluida con macUSB no está disponible o no ha superado la verificación. Vuelve a instalar la app."
+-          }
+-        },
+-        "fa" : {
+-          "stringUnit" : {
+-            "state" : "translated",
+-            "value" : "ابزار wimlib همراه macUSB در دسترس نیست یا تأیید نشد. برنامه را دوباره نصب کنید."
+-          }
+-        },
+-        "fr" : {
+-          "stringUnit" : {
+-            "state" : "translated",
+-            "value" : "L’outil wimlib fourni avec macUSB n’est pas disponible ou n’a pas réussi la vérification. Réinstallez l’app."
+-          }
+-        },
+-        "it" : {
+-          "stringUnit" : {
+-            "state" : "translated",
+-            "value" : "Lo strumento wimlib incluso in macUSB non è disponibile o non ha superato la verifica. Reinstalla l’app."
+-          }
+-        },
+-        "ja" : {
+-          "stringUnit" : {
+-            "state" : "translated",
+-            "value" : "macUSBに含まれているwimlibツールが使用できないか、検証に失敗しました。アプリを再インストールしてください。"
+-          }
+-        },
+-        "nl" : {
+-          "stringUnit" : {
+-            "state" : "translated",
+-            "value" : "Het meegeleverde hulpmiddel wimlib van macUSB is niet beschikbaar of de verificatie is mislukt. Installeer de app opnieuw."
+-          }
+-        },
+-        "pl" : {
+-          "stringUnit" : {
+-            "state" : "translated",
+-            "value" : "Narzędzie wimlib dołączone do macUSB jest niedostępne lub nie przeszło weryfikacji. Zainstaluj aplikację ponownie."
+-          }
+-        },
+-        "pt-BR" : {
+-          "stringUnit" : {
+-            "state" : "translated",
+-            "value" : "A ferramenta wimlib incluída no macUSB não está disponível ou falhou na verificação. Reinstale o app."
+-          }
+-        },
+-        "ru" : {
+-          "stringUnit" : {
+-            "state" : "translated",
+-            "value" : "Инструмент wimlib, входящий в состав macUSB, недоступен или не прошел проверку. Переустановите приложение."
+-          }
+-        },
+-        "tr" : {
+-          "stringUnit" : {
+-            "state" : "translated",
+-            "value" : "macUSB ile birlikte gelen wimlib aracı kullanılamıyor veya doğrulamadan geçemedi. Uygulamayı yeniden yükleyin."
+-          }
+-        },
+-        "uk" : {
+-          "stringUnit" : {
+-            "state" : "translated",
+-            "value" : "Інструмент wimlib, що входить до складу macUSB, недоступний або не пройшов перевірку. Перевстановіть програму."
+-          }
+-        },
+-        "vi" : {
+-          "stringUnit" : {
+-            "state" : "translated",
+-            "value" : "Công cụ wimlib đi kèm macUSB không khả dụng hoặc không vượt qua xác minh. Hãy cài đặt lại ứng dụng."
+-          }
+-        },
+-        "zh-Hans" : {
+-          "stringUnit" : {
+-            "state" : "translated",
+-            "value" : "macUSB 随附的 wimlib 工具不可用或未通过验证。请重新安装该 App。"
++            "value" : "Das MacPorts-Programm wimlib ist nicht verfügbar oder hat die Überprüfung nicht bestanden."
++          }
++        },
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "The MacPorts wimlib tool is unavailable or failed verification."
++          }
++        },
++        "es" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "La herramienta wimlib de MacPorts no está disponible o no ha superado la verificación."
++          }
++        },
++        "fa" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "ابزار wimlib در MacPorts در دسترس نیست یا تأیید نشد."
++          }
++        },
++        "fr" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "L’outil wimlib de MacPorts est indisponible ou n’a pas réussi la vérification."
++          }
++        },
++        "it" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Lo strumento wimlib di MacPorts non è disponibile o non ha superato la verifica."
++          }
++        },
++        "ja" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "MacPorts の wimlib が利用できないか、検証に失敗しました。"
++          }
++        },
++        "nl" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Het wimlib-hulpmiddel van MacPorts is niet beschikbaar of de verificatie is mislukt."
++          }
++        },
++        "pl" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Narzędzie wimlib z MacPorts jest niedostępne lub nie przeszło weryfikacji."
++          }
++        },
++        "pt-BR" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "A ferramenta wimlib do MacPorts não está disponível ou falhou na verificação."
++          }
++        },
++        "ru" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Инструмент wimlib из MacPorts недоступен или не прошёл проверку."
++          }
++        },
++        "tr" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "MacPorts wimlib aracı kullanılamıyor veya doğrulamadan geçemedi."
++          }
++        },
++        "uk" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Інструмент wimlib з MacPorts недоступний або не пройшов перевірку."
++          }
++        },
++        "vi" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Công cụ wimlib của MacPorts không khả dụng hoặc không vượt qua xác minh."
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "MacPorts 的 wimlib 工具不可用或未通过验证。"
+           }
+         }
+       }
