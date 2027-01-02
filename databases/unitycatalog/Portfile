@@ -1,0 +1,212 @@
+# -*- coding: utf-8; mode: tcl; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- vim:fenc=utf-8:ft=tcl:et:sw=4:ts=4:sts=4
+
+PortSystem          1.0
+PortGroup           github 1.0
+PortGroup           java 1.0
+
+github.setup        unitycatalog unitycatalog 0.8.0 v
+github.tarball_from archive
+revision            0
+
+categories          databases java
+maintainers         {databricks.com:josh.seidel @josh-seidel-db} openmaintainer
+license             Apache-2
+supported_archs     noarch
+platforms           {darwin any}
+homepage            https://www.unitycatalog.io/
+
+description         Open, multi-modal catalog for data and AI
+long_description    Unity Catalog is an open source catalog for data and AI. \
+                    It governs tables, volumes, functions, and models through \
+                    an open REST API. This port builds the Unity Catalog server \
+                    and its command-line client, uc, and the Unity Catalog \
+                    connector for one Apache Spark version.
+
+checksums           rmd160  220a3aed60c77515702d19e4313e40281cea6ee0 \
+                    sha256  a68944339630bafc59214ec57ab49585f1a9533d50fe064cc62a05fc7660d2c7 \
+                    size    21587875
+
+java.version        17
+
+depends_build-append \
+                    port:sbt
+
+use_configure       no
+
+set ucdir           ${prefix}/share/${name}
+set datadir         ${prefix}/var/db/${name}
+set logdir          ${prefix}/var/log/${name}
+set svcuser         unitycatalog
+
+add_users           ${svcuser} group=${svcuser} realname=Unity\ Catalog \
+                    shell=/usr/bin/false
+
+set uc_spark        {4.0 4.4.1 4.1 4.4.1 4.2 4.4.1 4.3 4.5.0}
+set spark_variants  {}
+foreach {line delta} ${uc_spark} {
+    lappend spark_variants spark[string map {. {}} ${line}]
+}
+foreach {line delta} ${uc_spark} {
+    set v spark[string map {. {}} ${line}]
+    variant ${v} conflicts {*}[lsearch -all -inline -not ${spark_variants} ${v}] \
+        description "Install the Unity Catalog connector for Apache Spark ${line}" "
+        depends_lib-append port:apache-spark-${line}
+    "
+}
+if {![variant_isset spark40] && ![variant_isset spark41] && ![variant_isset spark42]} {
+    default_variants +spark43
+}
+set spark_line      {}
+set delta_version   {}
+foreach {line delta} ${uc_spark} {
+    if {[variant_isset spark[string map {. {}} ${line}]]} {
+        set spark_line ${line}
+        set delta_version ${delta}
+    }
+}
+
+proc sbt {args} {
+    global java.home prefix worksrcpath
+    system -W ${worksrcpath} "JAVA_HOME=${java.home} ${prefix}/bin/sbt \
+        -batch \
+        --java-home ${java.home} \
+        -Duser.home=${worksrcpath} \
+        -Dsbt.boot.directory=${worksrcpath}/.sbt/boot \
+        -Dsbt.global.base=${worksrcpath}/.sbt \
+        -Dsbt.ivy.home=${worksrcpath}/.ivy2 \
+        [join ${args}]"
+}
+
+build {
+    sbt createTarball
+    if {${spark_line} ne ""} {
+        sbt -DsparkVersion=${spark_line} -DdeltaVersion=${delta_version} \
+            spark/package \
+            {"export spark/Runtime/fullClasspathAsJars"} \
+            {"export spark/Test/managedClasspath"} \
+            > ${workpath}/spark-classpath.txt
+    }
+}
+
+test.run            yes
+test {
+    sbt server/test cli/test
+}
+
+destroot {
+    set tarball [glob ${worksrcpath}/target/unitycatalog-*.tar.gz]
+    set stage ${workpath}/stage
+    xinstall -d ${stage}
+    system -W ${stage} "tar -xzf ${tarball}"
+
+    xinstall -d ${destroot}${ucdir}/jars ${destroot}${prefix}/bin
+    foreach jar [glob ${stage}/jars/*.jar] {
+        xinstall -m 0644 ${jar} ${destroot}${ucdir}/jars
+    }
+
+    set fp [open ${stage}/jars/classpath r]
+    set cp {}
+    foreach entry [split [string trim [read ${fp}]] :] {
+        lappend cp ${ucdir}/jars/[file tail ${entry}]
+    }
+    close ${fp}
+    set fp [open ${destroot}${ucdir}/jars/classpath w]
+    puts -nonewline ${fp} [join ${cp} :]
+    close ${fp}
+
+    file copy ${stage}/etc ${destroot}${ucdir}/etc
+
+    set fp [open ${destroot}${prefix}/bin/unitycatalog-server w 0755]
+    puts ${fp} "#!/bin/sh"
+    puts ${fp} "UC_HOME=\"\${UNITYCATALOG_HOME:-\$HOME/.unitycatalog}\""
+    puts ${fp} "\[ -d \"\$UC_HOME/etc\" \] || { mkdir -p \"\$UC_HOME\" && cp -R ${ucdir}/etc \"\$UC_HOME/etc\"; } || exit 1"
+    puts ${fp} "cd \"\$UC_HOME\" || exit 1"
+    puts ${fp} "JAVA_HOME=\$(/usr/libexec/java_home -v ${java.version}) || exit 1"
+    puts ${fp} "exec \"\$JAVA_HOME/bin/java\" -cp \"\$(cat ${ucdir}/jars/classpath)\" io.unitycatalog.server.UnityCatalogServer \"\$@\""
+    close ${fp}
+
+    set fp [open ${destroot}${prefix}/bin/uc w 0755]
+    puts ${fp} "#!/bin/sh"
+    puts ${fp} "JAVA_HOME=\$(/usr/libexec/java_home -v ${java.version}) || exit 1"
+    puts ${fp} "exec \"\$JAVA_HOME/bin/java\" -cp \"\$(cat ${ucdir}/jars/classpath)\" io.unitycatalog.cli.UnityCatalogCli \"\$@\""
+    close ${fp}
+
+    if {${spark_line} ne ""} {
+        set jarname {(_2\.1[23])?-[0-9][^-]*(-[A-Za-z0-9]+)?\.jar$}
+        set sparkjars {}
+        foreach j [glob -tails -directory ${prefix}/share/apache-spark-${spark_line}/jars *.jar] {
+            lappend sparkjars [regsub ${jarname} ${j} {}]
+        }
+        set fp [open ${workpath}/spark-classpath.txt r]
+        set exports [lsearch -all -inline -glob [split [read ${fp}] \n] /*.jar*]
+        close ${fp}
+        xinstall -d ${destroot}${ucdir}/spark/jars
+        foreach jar [split [lindex ${exports} 0] :] {
+            if {[regsub ${jarname} [file tail ${jar}] {}] ni ${sparkjars}} {
+                xinstall -m 0644 ${jar} ${destroot}${ucdir}/spark/jars
+            }
+        }
+        foreach jar [split [lindex ${exports} 1] :] {
+            if {[string match delta-* [file tail ${jar}]]} {
+                xinstall -m 0644 ${jar} ${destroot}${ucdir}/spark/jars
+            }
+        }
+        set jars {}
+        foreach jar [lsort [glob -tails -directory ${destroot}${ucdir}/spark/jars *.jar]] {
+            lappend jars ${ucdir}/spark/jars/${jar}
+        }
+        set fp [open ${destroot}${ucdir}/spark/jars-list w]
+        puts -nonewline ${fp} [join ${jars} ,]
+        close ${fp}
+    }
+
+    set docdir ${prefix}/share/doc/${name}
+    xinstall -d ${destroot}${docdir}
+    xinstall -m 0644 -W ${worksrcpath} LICENSE NOTICE README.md ${destroot}${docdir}
+
+    xinstall -d -m 0750 -o ${svcuser} -g ${svcuser} \
+        ${destroot}${datadir} ${destroot}${logdir}
+    destroot.keepdirs-append ${destroot}${datadir} ${destroot}${logdir}
+}
+
+startupitem.create  yes
+startupitem.user    ${svcuser}
+startupitem.group   ${svcuser}
+startupitem.executable \
+                    /usr/bin/env UNITYCATALOG_HOME=${datadir} \
+                    ${prefix}/bin/unitycatalog-server
+startupitem.logfile ${logdir}/${name}.log
+
+notes "
+Start a server on http://localhost:8080 with its state in ~/.unitycatalog:
+
+    unitycatalog-server
+
+The service keeps its state in ${datadir}.
+The server listens on all network interfaces with authorization off. To
+turn it on, see etc/conf/server.properties in the state directory.
+
+A new release may need a database schema upgrade, which can't be undone.
+The server then refuses to start until it is done. Stop the service, back
+up ${datadir}/etc/db, and run:
+
+    sudo -u ${svcuser} env UNITYCATALOG_HOME=${datadir} \\
+        unitycatalog-server --upgrade-schema
+"
+if {${spark_line} ne ""} {
+    notes-append "
+With the server running, Spark ${spark_line} reads its tables through the
+installed connector:
+
+    env JAVA_HOME=\$(/usr/libexec/java_home -v ${java.version}) \\
+        SPARK_HOME=${prefix}/share/apache-spark-${spark_line} \\
+        ${prefix}/share/apache-spark-${spark_line}/bin/spark-sql \\
+        --jars \$(cat ${ucdir}/spark/jars-list) \\
+        --conf spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension \\
+        --conf spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog \\
+        --conf spark.sql.catalog.unity=io.unitycatalog.spark.UCSingleCatalog \\
+        --conf spark.sql.catalog.unity.uri=http://localhost:8080 \\
+        --conf spark.sql.catalog.unity.token= \\
+        --conf spark.sql.defaultCatalog=unity
+"
+}
