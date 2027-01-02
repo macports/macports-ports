@@ -1,0 +1,151 @@
+# -*- coding: utf-8; mode: tcl; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- vim:fenc=utf-8:ft=tcl:et:sw=4:ts=4:sts=4
+
+PortSystem          1.0
+PortGroup           golang 1.0
+
+go.setup            github.com/kubetail-org/kubetail 0.1.0 desktop/v
+github.tarball_from releases
+name                kubetail-desktop
+revision            0
+
+# Every Go module and crate the build needs, and the webview prebuilt by
+# Kubetail's release, so the build needs no network and no Node.
+distname            kubetail-desktop-${version}-vendored
+
+categories          aqua devel
+license             Apache-2
+maintainers         {kubetail.com:andres @amorey} openmaintainer
+installs_libs       no
+
+description         Desktop app for Kubetail, a real-time logging dashboard for Kubernetes
+long_description    Kubetail Desktop is a desktop app for Kubetail, a real-time \
+                    logging dashboard for Kubernetes. It views logs from all the \
+                    containers in a workload merged into a single, chronological \
+                    timeline, browses the cluster's objects and events, and runs \
+                    an assistant that works with the cluster.
+
+checksums           ${distname}${extract.suffix} \
+                    rmd160  499c271cecc14bb178a147d223fdc01e926b0aaa \
+                    sha256  ec87cbfdbd7fca6dc0b7dfab11e101da7c55f08134bfbe334aa6e18d88530767 \
+                    size    110613286
+
+# The app's minimumSystemVersion, macOS 15.
+platforms           {darwin >= 24}
+supported_archs     arm64 x86_64
+
+# The sidecar's Go and the host's Rust: at least the versions Kubetail pins.
+go.toolchain_min    1.27.4
+set rust_min        1.99.1
+
+depends_build-append \
+                    port:cargo \
+                    port:rust
+
+# Go and Cargo cross-compile; Rust needs each architecture's std, so a
+# universal build needs rust +universal.
+depends_skip_archcheck-append \
+                    cargo \
+                    go
+
+# +universal builds each architecture and joins them with lipo.
+variant universal {}
+
+# The architectures to build, and their names in Go and Rust.
+array set kubetail_goarch {arm64 arm64 x86_64 amd64}
+array set kubetail_rusttarget {arm64 aarch64-apple-darwin x86_64 x86_64-apple-darwin}
+
+set desktop_app     ${applications_dir}/Kubetail.app
+set desktop_dir     ${worksrcpath}/apps/desktop
+
+pre-build {
+    if {![regexp {^rustc ([0-9.]+)} [exec ${prefix}/bin/rustc --version] -> rust_version]
+        || [vercmp ${rust_version} ${rust_min}] < 0} {
+        return -code error "${name} needs Rust ${rust_min} or newer: upgrade the rust port"
+    }
+}
+
+# VENDORED.md's commands, for each architecture. Without default features the
+# app makes no update checks: MacPorts owns the install and its updates.
+build {
+    set sidecar_env "GOTOOLCHAIN=local GOPROXY=off GOFLAGS=-modcacherw"
+
+    # Built for this machine: under another GOARCH, `go run` would build it for
+    # that architecture too.
+    system -W ${desktop_dir} "env ${sidecar_env} ${go.bin} build -o ${workpath}/build-sidecar scripts/build-sidecar.go"
+
+    foreach arch [get_canonical_archs] {
+        system -W ${desktop_dir} \
+            "env ${sidecar_env} GOARCH=$kubetail_goarch(${arch}) KUBETAIL_HOST_TRIPLE=$kubetail_rusttarget(${arch}) ${workpath}/build-sidecar"
+        system -W ${desktop_dir}/src-tauri \
+            "env RUSTC=${prefix}/bin/rustc ${prefix}/bin/cargo build --release --frozen -j${build.jobs} \
+                --no-default-features --features tauri/custom-protocol \
+                --target $kubetail_rusttarget(${arch})"
+    }
+}
+
+# The bundle Tauri's bundler makes: the host and the sidecar in Contents/MacOS,
+# where the host finds the sidecar, and the icon. Signed ad hoc, inside out.
+destroot {
+    set contents ${destroot}${desktop_app}/Contents
+    xinstall -d ${contents}/MacOS ${contents}/Resources
+
+    set hosts {}
+    set sidecars {}
+    foreach arch [get_canonical_archs] {
+        lappend hosts ${desktop_dir}/src-tauri/target/$kubetail_rusttarget(${arch})/release/kubetail-desktop
+        lappend sidecars ${desktop_dir}/src-tauri/binaries/kubetail-sidecar-$kubetail_rusttarget(${arch})
+    }
+    system "/usr/bin/lipo -create [join ${hosts}] -output ${contents}/MacOS/kubetail-desktop"
+    system "/usr/bin/lipo -create [join ${sidecars}] -output ${contents}/MacOS/kubetail-sidecar"
+    file attributes ${contents}/MacOS/kubetail-desktop -permissions 0755
+    file attributes ${contents}/MacOS/kubetail-sidecar -permissions 0755
+
+    xinstall -m 0644 ${desktop_dir}/src-tauri/icons/icon.icns ${contents}/Resources/icon.icns
+
+    # productName, identifier and minimumSystemVersion are tauri.conf.json's.
+    set plist [open ${contents}/Info.plist w]
+    puts ${plist} "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>Kubetail</string>
+    <key>CFBundleExecutable</key>
+    <string>kubetail-desktop</string>
+    <key>CFBundleIconFile</key>
+    <string>icon.icns</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.kubetail.desktop</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Kubetail</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${version}</string>
+    <key>CFBundleVersion</key>
+    <string>${version}</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>"
+    close ${plist}
+
+    system "/usr/bin/codesign --force --sign - ${contents}/MacOS/kubetail-sidecar"
+    system "/usr/bin/codesign --force --sign - ${destroot}${desktop_app}"
+
+    xinstall -d ${destroot}${prefix}/share/doc/${name}
+    xinstall -m 0644 ${worksrcpath}/LICENSE ${destroot}${prefix}/share/doc/${name}/
+}
+
+notes "
+Kubetail keeps your sign-ins and keys in the login keychain, where each item
+trusts the sidecar that saved it. MacPorts signs the app ad hoc, by the build's
+hash, so after each upgrade macOS asks once for each saved item: allow
+Kubetail's sidecar to read it.
+"
